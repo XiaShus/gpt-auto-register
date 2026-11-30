@@ -8,6 +8,10 @@ import {
   deletePushTarget,
   testPushTarget,
   retryPendingPush,
+  quotaGuardStatus,
+  quotaGuardConfig,
+  quotaGuardProbe,
+  quotaGuardRunOnce,
 } from '@/api/settings'
 import FooterToolbar from '@/components/FooterToolbar.vue'
 
@@ -18,6 +22,32 @@ const savingIds = ref(new Set())
 const testingIds = ref(new Set())
 const retrying = ref(false)
 const draft = reactive({ name: '', type: 'chatgpt2api', url: '', credential: '', groupId: '', weight: 1, timeout: 60 })
+
+const guardLoading = ref(false)
+const guardSaving = ref(false)
+const guardRunning = ref(false)
+const guardProbe = ref({ targets: [], summary: {} })
+const guardMeta = ref({ last_action: '', auto_state: '', cache_age_seconds: null, alerts: [], degraded_targets: [] })
+const guardForm = reactive({
+  enabled: false,
+  interval_seconds: 60,
+  min_total_quota: 38000,
+  target_total_quota: 50000,
+  min_total_active: 2500,
+  target_total_active: 3200,
+  max_batch_size: 100,
+  min_mail_reserve: 300,
+  quota_per_account: 20,
+  min_trigger_batch: 15,
+  push_after_batch: true,
+  batch_cooldown_seconds: 180,
+  critical_batch_cooldown_seconds: 45,
+  per_target_min_quota: 7000,
+  per_target_critical_quota: 5000,
+  per_target_min_active: 500,
+  per_target_critical_active: 380,
+  concurrency: 40,
+})
 
 const enabledCount = computed(() => targets.value.filter((t) => t.enabled).length)
 const totalWeight = computed(() => targets.value.filter((t) => t.enabled).reduce((s, t) => s + (t.weight || 1), 0))
@@ -124,6 +154,65 @@ async function testTarget(target) {
   }
 }
 
+async function loadGuard() {
+  guardLoading.value = true
+  try {
+    const res = await quotaGuardStatus()
+    if (res.config) Object.assign(guardForm, res.config)
+    guardProbe.value = res.probe || { targets: [], summary: {} }
+    guardMeta.value = {
+      last_action: res.last_action || '',
+      auto_state: res.auto_state || '',
+      cache_age_seconds: res.cache_age_seconds ?? null,
+      alerts: res.alerts || [],
+      degraded_targets: res.degraded_targets || [],
+    }
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    guardLoading.value = false
+  }
+}
+
+async function saveGuard() {
+  guardSaving.value = true
+  try {
+    const res = await quotaGuardConfig({ ...guardForm })
+    if (res.config) Object.assign(guardForm, res.config)
+    ElMessage.success('额度守护配置已保存')
+    loadGuard()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    guardSaving.value = false
+  }
+}
+
+async function probeGuard() {
+  try {
+    const res = await quotaGuardProbe()
+    guardProbe.value = { targets: res.targets || [], summary: res.summary || {} }
+    ElMessage.success('已刷新各池额度')
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
+}
+
+async function runGuardOnce() {
+  guardRunning.value = true
+  try {
+    const res = await quotaGuardRunOnce()
+    const r = res.result || {}
+    if (r.scheduled) ElMessage.success('巡检已在后台执行，稍点「探测额度」看结果')
+    else ElMessage.success(r.triggered ? `已触发补号 batch=${r.batch}` : `未触发：${r.reason || '-'}`)
+    loadGuard()
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    guardRunning.value = false
+  }
+}
+
 async function retryPending() {
   retrying.value = true
   try {
@@ -137,8 +226,12 @@ async function retryPending() {
   }
 }
 
-onActivated(() => load())
+onActivated(() => {
+  load()
+  loadGuard()
+})
 load()
+loadGuard()
 </script>
 
 <template>
@@ -272,6 +365,124 @@ load()
           </el-col>
         </el-row>
       </el-form>
+    </el-card>
+
+    <el-card shadow="never" style="margin-top: 16px" v-loading="guardLoading">
+      <template #header>
+        <span class="section-title" style="margin: 0">额度巡检 · 自动补号</span>
+        <el-switch v-model="guardForm.enabled" style="margin-left: 12px" active-text="已启用" inactive-text="关闭" />
+      </template>
+      <p class="hint">
+        每分钟并发巡检已启用的 <b>ChatGPT2API</b> 渠道 <code>active</code> 与 <code>total_quota</code>。
+        总水位或任意单池低于阈值时自动以最优 <b>ChatGPT + ZooProxy 9 国黄金格</b> 边注边推并定向灌入缺口池；
+        <b>不会</b>在手动批量运行时抢跑，探活异常池会被自动屏蔽不推号。
+      </p>
+      <p v-if="guardMeta.last_action" class="hint">
+        上次动作：{{ guardMeta.last_action }} · auto={{ guardMeta.auto_state }}
+        <span v-if="guardMeta.cache_age_seconds != null"> · 缓存龄 {{ guardMeta.cache_age_seconds }}s</span>
+      </p>
+      <div v-if="guardMeta.alerts?.length" style="margin-bottom: 10px">
+        <el-alert
+          v-for="(al, idx) in guardMeta.alerts"
+          :key="idx"
+          :title="al.message"
+          :type="al.level === 'critical' ? 'error' : 'warning'"
+          :closable="false"
+          show-icon
+          style="margin-bottom: 6px"
+        />
+      </div>
+      <p v-if="guardProbe.summary?.total_quota != null" class="hint">
+        当前合计额度 <b>{{ guardProbe.summary.total_quota }}</b>
+        · active {{ guardProbe.summary.total_active ?? '—' }}
+        · 可读渠道 {{ guardProbe.summary.ok_count }}/{{ guardProbe.summary.target_count }}
+      </p>
+      <el-table :data="guardProbe.targets" size="small" style="width: 100%; margin-bottom: 12px" empty-text="先点「探测额度」">
+        <el-table-column prop="name" label="渠道" min-width="120" />
+        <el-table-column prop="total_quota" label="total_quota" width="110" />
+        <el-table-column prop="active" label="active" width="80" />
+        <el-table-column label="状态" width="100">
+          <template #default="{ row }">
+            <el-tag :type="row.ok ? 'success' : 'danger'" size="small">{{ row.ok ? '正常' : '失败' }}</el-tag>
+          </template>
+        </el-table-column>
+      </el-table>
+      <el-form label-position="top" style="max-width: 920px">
+        <el-row :gutter="12">
+          <el-col :span="6">
+            <el-form-item label="巡检间隔 (秒)">
+              <el-input-number v-model="guardForm.interval_seconds" :min="30" :max="86400" style="width: 100%" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="6">
+            <el-form-item label="低于则补号 (total_quota)">
+              <el-input-number v-model="guardForm.min_total_quota" :min="0" style="width: 100%" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="6">
+            <el-form-item label="补到约 (total_quota)">
+              <el-input-number v-model="guardForm.target_total_quota" :min="0" style="width: 100%" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="6">
+            <el-form-item label="单批最多注册数">
+              <el-input-number v-model="guardForm.max_batch_size" :min="1" :max="500" style="width: 100%" />
+            </el-form-item>
+          </el-col>
+        </el-row>
+        <el-row :gutter="12">
+          <el-col :span="6">
+            <el-form-item label="单池最低 active">
+              <el-input-number v-model="guardForm.per_target_min_active" :min="0" style="width: 100%" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="6">
+            <el-form-item label="单池危急 active">
+              <el-input-number v-model="guardForm.per_target_critical_active" :min="0" style="width: 100%" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="6">
+            <el-form-item label="批间冷却 (秒)">
+              <el-input-number v-model="guardForm.batch_cooldown_seconds" :min="15" :max="86400" style="width: 100%" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="6">
+            <el-form-item label="危急冷却 (秒)">
+              <el-input-number v-model="guardForm.critical_batch_cooldown_seconds" :min="0" :max="86400" style="width: 100%" />
+            </el-form-item>
+          </el-col>
+        </el-row>
+        <el-row :gutter="12">
+          <el-col :span="6">
+            <el-form-item label="预留可用邮箱 ≥">
+              <el-input-number v-model="guardForm.min_mail_reserve" :min="0" style="width: 100%" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="6">
+            <el-form-item label="估计每号贡献额度">
+              <el-input-number v-model="guardForm.quota_per_account" :min="1" :max="500" style="width: 100%" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="6">
+            <el-form-item label="单池最低额度 (0=关)">
+              <el-input-number v-model="guardForm.per_target_min_quota" :min="0" style="width: 100%" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="6">
+            <el-form-item label="注册并发数">
+              <el-input-number v-model="guardForm.concurrency" :min="1" :max="100" style="width: 100%" />
+            </el-form-item>
+          </el-col>
+        </el-row>
+        <el-form-item label="批尾兜底补推待推账号">
+          <el-switch v-model="guardForm.push_after_batch" />
+        </el-form-item>
+      </el-form>
+      <el-space>
+        <el-button type="primary" :loading="guardSaving" @click="saveGuard">保存守护配置</el-button>
+        <el-button @click="probeGuard">探测额度</el-button>
+        <el-button :loading="guardRunning" @click="runGuardOnce">立即巡检一次</el-button>
+      </el-space>
     </el-card>
 
     <FooterToolbar>

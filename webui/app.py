@@ -27,6 +27,7 @@ sys.path.insert(0, str(ROOT))
 
 from . import db, export_formats, registrar  # noqa: E402
 from .auto_loop import CONTROLLER as AUTO_LOOP  # noqa: E402
+from .quota_guard import CONTROLLER as QUOTA_GUARD  # noqa: E402
 from proxy_secrets import (  # noqa: E402
     SECRETS_PATH,
     apply_for_auto_loop,
@@ -43,20 +44,33 @@ from mail_providers import (  # noqa: E402
     list_providers,
 )
 
-# 启动时自动释放卡死的 in_use 号（上次进程崩溃 / 强退留下的）
-try:
-    _released = db.release_stale_in_use(stale_seconds=1800)
-    if _released > 0:
-        logging.getLogger("webui").info(f"[startup] 释放 {_released} 个卡死的 in_use 号")
-except Exception as _e:
-    logging.getLogger("webui").warning(f"[startup] release_stale 失败: {_e}")
-
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     datefmt="%H:%M:%S",
 )
 logger = logging.getLogger("webui")
+
+# 启动时立即释放上次崩溃/重启遗留的全部 in_use 号与僵尸 running 记录（进程刚起，内存中无任何在跑 worker）
+_APP_STARTED_AT = time.time()
+try:
+    _released = db.release_stale_in_use(stale_seconds=0)
+    if _released > 0:
+        logger.info(f"[startup] 启动自动清理 {_released} 个遗留 in_use 号")
+except Exception as _e:
+    logger.warning(f"[startup] release_stale 失败: {_e}")
+
+try:
+    _stale_runs = db.fail_stale_running_runs("进程重启中断")
+    if _stale_runs > 0:
+        logger.info(f"[startup] 启动自动收口 {_stale_runs} 条遗留 running 记录")
+except Exception as _e:
+    logger.warning(f"[startup] fail_stale_running_runs 失败: {_e}")
+
+try:
+    QUOTA_GUARD.ensure_thread()
+except Exception as _e:
+    logger.warning(f"[startup] quota_guard 启动失败: {_e}")
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -77,6 +91,10 @@ class ImportReq(BaseModel):
 
 class RegisterReq(BaseModel):
     email: Optional[str] = Field(None, description="留空 = 自动 claim 下一个 available")
+    registration_driver: str = Field(
+        "chatgpt",
+        description="chatgpt=ChatGPT 全链路；platform=Platform OAuth 直注册（需 cf2）",
+    )
     want_access_token: bool = True
     want_session_token: bool = True
     want_refresh_token: bool = False
@@ -108,6 +126,9 @@ class RegisterReq(BaseModel):
     # 缓存 / 直接打 API 的保守兜底：漏传时宁可不绑，也不替调用方做一个不可逆的决定。
     # 真实默认值由前端 form store 的 want2fa / autoWant2fa 决定。
     want_2fa: bool = False
+    # 批量跑号提速：先入库，跑完再批量推池；关闭 sync_after_import 避免每号卡远程同步。
+    defer_panel_export: bool = False
+    chatgpt2api_sync_after_import: bool = True
 
 
 # ──────────────────────── API ────────────────────────
@@ -115,7 +136,12 @@ class RegisterReq(BaseModel):
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "stats": db.stats()}
+    return {
+        "ok": True,
+        "stats": db.stats(),
+        "uptime_seconds": round(max(0.0, time.time() - _APP_STARTED_AT), 2),
+        "quota_guard_thread_alive": bool(QUOTA_GUARD.status().get("thread_alive")),
+    }
 
 
 @app.post("/api/import")
@@ -359,6 +385,7 @@ def api_register(req: RegisterReq):
             )
 
     options = apply_optimal_proxy_options({
+        "registration_driver": (req.registration_driver or "chatgpt").strip().lower(),
         "want_access_token": req.want_access_token,
         "want_session_token": req.want_session_token,
         "want_refresh_token": req.want_refresh_token,
@@ -386,6 +413,8 @@ def api_register(req: RegisterReq):
         "proxy_countries_zoo": req.proxy_countries_zoo,
         "proxy_countries_ipwo": req.proxy_countries_ipwo,
         "proxy_dual_mode": req.proxy_dual_mode,
+        "defer_panel_export": req.defer_panel_export,
+        "chatgpt2api_sync_after_import": req.chatgpt2api_sync_after_import,
     })
     run_id = registrar.start_registration(account, options)
     logger.info(f"[run] {run_id} -> {account['email']} (mail_source={mail_source})")
@@ -573,10 +602,25 @@ class SaveMailConfigReq(BaseModel):
     mail_source: Optional[str] = None
 
 
+def _validate_http_url_fields(payload: dict) -> None:
+    """拒绝 file:// 等非 http(s) URL 写入配置，防止 SSRF 探测污染 settings/push_targets。"""
+    for k, v in payload.items():
+        if not (k == "url" or k.endswith("_url")):
+            continue
+        s = str(v or "").strip()
+        if not s:
+            continue
+        low = s.lower()
+        if not (low.startswith("http://") or low.startswith("https://")):
+            raise HTTPException(400, f"字段 {k} 仅允许 http:// 或 https:// 地址")
+
+
 @app.post("/api/settings/mail")
 def api_save_mail_config(req: SaveMailConfigReq):
+    payload = req.model_dump(exclude_none=True)
+    _validate_http_url_fields(payload)
     try:
-        db.save_mail_config(req.model_dump(exclude_none=True))
+        db.save_mail_config(payload)
     except MailProviderError as e:
         raise HTTPException(400, str(e))
     return {"ok": True, "config": db.get_mail_config()}
@@ -777,7 +821,9 @@ def api_get_export_config():
 
 @app.post("/api/settings/export")
 def api_save_export_config(req: SaveExportConfigReq):
-    db.save_export_config(req.model_dump(exclude_none=True))
+    payload = req.model_dump(exclude_none=True)
+    _validate_http_url_fields(payload)
+    db.save_export_config(payload)
     return {"ok": True, "config": db.get_export_config()}
 
 
@@ -837,8 +883,10 @@ def api_list_push_targets():
 
 @app.post("/api/push-targets")
 def api_create_push_target(req: PushTargetReq):
+    payload = req.model_dump(exclude_none=True)
+    _validate_http_url_fields(payload)
     try:
-        target_id = db.create_push_target(req.model_dump(exclude_none=True))
+        target_id = db.create_push_target(payload)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     return {"ok": True, "id": target_id}
@@ -846,8 +894,10 @@ def api_create_push_target(req: PushTargetReq):
 
 @app.put("/api/push-targets/{target_id}")
 def api_update_push_target(target_id: int, req: PushTargetReq):
+    payload = req.model_dump(exclude_none=True)
+    _validate_http_url_fields(payload)
     try:
-        changed = db.update_push_target(target_id, req.model_dump(exclude_none=True))
+        changed = db.update_push_target(target_id, payload)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     if not changed:
@@ -887,20 +937,28 @@ def api_retry_pending_push(req: RetryPushReq):
 
     只挑「失败」的，不碰已成功的，避免重复入库。
     """
-    from . import exporter
+    from . import exporter, pool_balance
     pending = db.list_registered_push_pending(limit=req.limit)
     if not pending:
         return {"ok": True, "attempted": 0, "succeeded": 0, "results": []}
-    target = db.get_push_target(req.target_id) if req.target_id else db.pick_push_target()
-    if not target:
-        raise HTTPException(400, "没有可用的推送目标")
+    fixed_target = db.get_push_target(req.target_id) if req.target_id else None
+    if req.target_id and not fixed_target:
+        raise HTTPException(400, "指定的推送目标不存在")
     results = []
     succeeded = 0
+    last_target = fixed_target
     for cred in pending:
-        result = exporter.run_exports_to_target(cred, target)
+        target = fixed_target or pool_balance.pick_push_target() or db.pick_push_target()
+        if not target:
+            if not results:
+                raise HTTPException(400, "没有可用的推送目标")
+            break
+        last_target = target
+        result = exporter.run_exports_to_target(cred, {**target, "sync_after_import": True})
         ok = bool(result.get("ok"))
         message = str(result.get("message") or result.get("error") or "")
         db.record_push_result(int(target["id"]), ok, message)
+        pool_balance.record_push_outcome(int(target["id"]), ok)
         db.mark_registered_push(cred.get("email", ""), {
             "target_id": target.get("id"),
             "target_name": target.get("name"),
@@ -913,10 +971,10 @@ def api_retry_pending_push(req: RetryPushReq):
         results.append({"email": cred.get("email"), "ok": ok, "message": message})
     return {
         "ok": True,
-        "attempted": len(pending),
+        "attempted": len(results),
         "succeeded": succeeded,
         "results": results,
-        "target": {"id": target.get("id"), "name": target.get("name")},
+        "target": {"id": last_target.get("id"), "name": last_target.get("name")} if last_target else None,
     }
 
 
@@ -1238,6 +1296,10 @@ def api_proxy_preset():
 
 class AutoLoopStartReq(BaseModel):
     """跟 RegisterReq 复用同样的字段，auto-loop 内部传给每个 run。"""
+    registration_driver: str = Field(
+        "chatgpt",
+        description="chatgpt | platform",
+    )
     want_access_token: bool = True
     want_session_token: bool = True
     want_refresh_token: bool = False
@@ -1279,6 +1341,8 @@ class AutoLoopStartReq(BaseModel):
     # 是给旧前端缓存 / 直接打 API 的保守兜底：漏传时宁可不绑，也不要
     # 替调用方做一个不可逆的决定。真实默认值由 AutoLoop.vue 的 autoWant2fa 决定。
     want_2fa: bool = False
+    defer_panel_export: bool = False
+    chatgpt2api_sync_after_import: bool = True
 
 
 @app.post("/api/auto/start")
@@ -1316,6 +1380,156 @@ def api_auto_stop():
 @app.get("/api/auto/status")
 def api_auto_status():
     return {"ok": True, **AUTO_LOOP.status()}
+
+
+class QuotaGuardConfigReq(BaseModel):
+    enabled: Optional[bool] = None
+    interval_seconds: Optional[int] = Field(default=None, ge=30, le=86400)
+    min_total_quota: Optional[int] = Field(default=None, ge=0)
+    target_total_quota: Optional[int] = Field(default=None, ge=0)
+    min_total_active: Optional[int] = Field(default=None, ge=0)
+    target_total_active: Optional[int] = Field(default=None, ge=0)
+    max_batch_size: Optional[int] = Field(default=None, ge=1, le=500)
+    min_mail_reserve: Optional[int] = Field(default=None, ge=0)
+    quota_per_account: Optional[int] = Field(default=None, ge=1, le=500)
+    min_trigger_batch: Optional[int] = Field(default=None, ge=1, le=500)
+    push_after_batch: Optional[bool] = None
+    push_limit: Optional[int] = Field(default=None, ge=1, le=2000)
+    push_cap_per_batch: Optional[int] = Field(default=None, ge=1, le=500)
+    batch_cooldown_seconds: Optional[int] = Field(default=None, ge=15, le=86400)
+    critical_batch_cooldown_seconds: Optional[int] = Field(default=None, ge=0, le=86400)
+    per_target_min_quota: Optional[int] = Field(default=None, ge=0)
+    per_target_critical_quota: Optional[int] = Field(default=None, ge=0)
+    per_target_min_active: Optional[int] = Field(default=None, ge=0)
+    per_target_critical_active: Optional[int] = Field(default=None, ge=0)
+    concurrency: Optional[int] = Field(default=None, ge=1, le=100)
+    stall_timeout_seconds: Optional[int] = Field(default=None, ge=120, le=3600)
+    paused_timeout_seconds: Optional[int] = Field(default=None, ge=60, le=1800)
+    fail_trigger_delta_calls: Optional[int] = Field(default=None, ge=0, le=500)
+    fail_trigger_min_success_rate: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    switch_trigger_delta_calls: Optional[int] = Field(default=None, ge=0, le=2000)
+    failure_bonus_accounts: Optional[int] = Field(default=None, ge=0, le=300)
+
+
+class PoolBalanceConfigReq(BaseModel):
+    enabled: Optional[bool] = None
+    rebalance_interval_seconds: Optional[int] = Field(default=None, ge=60, le=86400)
+    traffic_ttl_seconds: Optional[int] = Field(default=None, ge=300, le=86400)
+    pin_below_active: Optional[int] = Field(default=None, ge=0)
+    surplus_active: Optional[int] = Field(default=None, ge=0)
+    min_push_weight: Optional[int] = Field(default=None, ge=1, le=100)
+    max_push_weight: Optional[int] = Field(default=None, ge=1, le=100)
+    push_fail_breaker_threshold: Optional[int] = Field(default=None, ge=1, le=50)
+    push_fail_breaker_seconds: Optional[int] = Field(default=None, ge=30, le=3600)
+    traffic_shares: Optional[dict[int, float]] = None
+
+
+@app.get("/api/quota-guard/status")
+def api_quota_guard_status(fresh: bool = False):
+    from .quota_guard import get_cached_probe, probe_push_targets
+
+    if fresh:
+        try:
+            probe_rows, probe_summary = probe_push_targets(force=True)
+            cache_age = 0.0
+        except Exception as exc:
+            probe_rows, probe_summary, cache_age = [], {"error": str(exc)}, None
+    else:
+        probe_rows, probe_summary, cache_age = get_cached_probe()
+    st = QUOTA_GUARD.status()
+    return {
+        "ok": True,
+        **st,
+        "cache_age_seconds": cache_age,
+        "probe": {
+            "targets": probe_rows,
+            "summary": probe_summary,
+            "cache_age_seconds": cache_age,
+            "fresh": bool(fresh),
+        },
+    }
+
+
+@app.post("/api/quota-guard/config")
+def api_quota_guard_config(req: QuotaGuardConfigReq):
+    from .quota_guard import save_config
+
+    payload = req.model_dump(exclude_none=True)
+    cfg = save_config(payload)
+    return {"ok": True, "config": cfg}
+
+
+@app.post("/api/quota-guard/probe")
+def api_quota_guard_probe():
+    from .quota_guard import probe_push_targets
+
+    rows, summary = probe_push_targets(force=True)
+    return {"ok": True, "targets": rows, "summary": summary, "cache_age_seconds": 0.0}
+
+
+@app.post("/api/quota-guard/run-once")
+def api_quota_guard_run_once(sync: bool = False):
+    result = QUOTA_GUARD.run_once(sync=sync)
+    if not result.get("ok", True):
+        raise HTTPException(400, result.get("error") or result.get("reason") or "执行失败")
+    return {"ok": True, "result": result}
+
+
+@app.get("/api/pool-balance/status")
+def api_pool_balance_status(fresh: bool = False):
+    from . import pool_balance
+    from .quota_guard import get_cached_probe, probe_push_targets
+
+    if fresh:
+        rows, summary = probe_push_targets(force=True)
+        cache_age = 0.0
+        traffic = pool_balance.refresh_traffic_shares_48h(force=True)
+        _, traffic_at = pool_balance.get_cached_traffic_shares()
+    else:
+        rows, summary, cache_age = get_cached_probe()
+        traffic, traffic_at = pool_balance.get_cached_traffic_shares()
+
+    traffic_age = round(max(0.0, time.time() - traffic_at), 2) if traffic_at > 0 else None
+    plan = pool_balance.compute_balance_plan(rows, traffic)
+    return {
+        "ok": True,
+        "config": pool_balance.get_config(),
+        "summary": summary,
+        "cache_age_seconds": cache_age,
+        "traffic_cache_age_seconds": traffic_age,
+        "fresh": bool(fresh),
+        "traffic_shares": traffic,
+        "plan": plan,
+        "breakers": pool_balance.get_breaker_status(),
+        "targets": [
+            {k: t.get(k) for k in ("id", "name", "weight", "enabled", "fail_count")}
+            for t in db.list_push_targets()
+        ],
+    }
+
+
+@app.post("/api/pool-balance/config")
+def api_pool_balance_config(req: PoolBalanceConfigReq):
+    from . import pool_balance
+
+    payload = req.model_dump(exclude_none=True)
+    shares = payload.pop("traffic_shares", None)
+    cfg = pool_balance.save_config(payload)
+    if shares:
+        pool_balance.set_traffic_shares(shares)
+    return {"ok": True, "config": cfg, "traffic_shares": pool_balance.get_cached_traffic_shares()[0]}
+
+
+@app.post("/api/pool-balance/rebalance")
+def api_pool_balance_rebalance(refresh_traffic: bool = True):
+    from . import pool_balance
+    from .quota_guard import probe_push_targets
+
+    rows, _ = probe_push_targets(force=True)
+    result = pool_balance.rebalance_push_weights(rows, refresh_traffic=refresh_traffic)
+    if not result.get("ok"):
+        raise HTTPException(400, result.get("reason") or "拉平失败")
+    return {"ok": True, **result}
 
 
 @app.get("/api/auto/stream")

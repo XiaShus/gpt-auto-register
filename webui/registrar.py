@@ -14,7 +14,7 @@ import time
 import traceback
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 ROOT = Path(__file__).resolve().parents[1]  # gpt-outlook-register/
 sys.path.insert(0, str(ROOT))
@@ -32,7 +32,52 @@ from . import db  # noqa: E402
 
 # run_id -> queue of log strings; sentinel = None 表示流结束
 _run_queues: dict[str, queue.Queue] = {}
+_run_queue_finished_at: dict[str, float] = {}
 _lock = threading.Lock()
+_RUN_QUEUE_MAX_ITEMS = 2000
+_RUN_QUEUE_TTL_SECONDS = 60.0
+_RUN_QUEUE_MAX_FINISHED = 100
+
+
+def _safe_queue_put(q: queue.Queue, item: Any) -> None:
+    """有界队列写入：满时丢弃最旧日志，防止无人订阅 SSE 时单 run 内存膨胀。"""
+    try:
+        q.put_nowait(item)
+        return
+    except queue.Full:
+        pass
+    try:
+        q.get_nowait()
+    except queue.Empty:
+        pass
+    try:
+        q.put_nowait(item)
+    except queue.Full:
+        pass
+
+
+def _prune_finished_run_queues(now: Optional[float] = None) -> int:
+    """回收已结束且超过 TTL 或超出数量上限的日志队列，杜绝无人值守模式内存泄漏。"""
+    ts = time.time() if now is None else float(now)
+    removed = 0
+    with _lock:
+        expired = [
+            rid
+            for rid, fin_at in _run_queue_finished_at.items()
+            if (ts - fin_at) >= _RUN_QUEUE_TTL_SECONDS
+        ]
+        for rid in expired:
+            _run_queue_finished_at.pop(rid, None)
+            if _run_queues.pop(rid, None) is not None:
+                removed += 1
+        if len(_run_queue_finished_at) > _RUN_QUEUE_MAX_FINISHED:
+            overflow = sorted(_run_queue_finished_at.items(), key=lambda kv: kv[1])
+            drop_n = len(_run_queue_finished_at) - _RUN_QUEUE_MAX_FINISHED
+            for rid, _ in overflow[:drop_n]:
+                _run_queue_finished_at.pop(rid, None)
+                if _run_queues.pop(rid, None) is not None:
+                    removed += 1
+    return removed
 
 # 当前线程正在跑哪个 run。
 # ⚠️ 为什么需要这个：QueueLogHandler 是挂在 **root logger** 上的，而 root logger
@@ -67,19 +112,18 @@ class QueueLogHandler(logging.Handler):
     def emit(self, record: logging.LogRecord):
         try:
             # emit 是在**打日志的那条线程**里同步跑的，所以这里读到的就是
-            # 日志产生者的 run_id。别人 run 的日志直接丢掉。
+            # 日志产生者的 run_id。严格只收本 run 线程产生的日志，避免把
+            # auto_loop / 代理预检（zooproxy/ipwo）/ proxy_balance / uvicorn 等
+            # rid=None 的全局线程日志广播到所有并发 run 的 .log 和 SSE 流中。
             rid = getattr(_current_run, "run_id", None)
-            if rid is not None and rid != self.run_id:
+            if rid != self.run_id:
                 return
-            # rid is None = 不属于任何 run（webui 请求线程、启动期日志等）。
-            # 这类照旧广播给所有 handler —— 宁可多收也不能丢，日志文件
-            # 开头那句 "webui: [run] xxx -> email@..." 就是这么来的。
             msg = self.format(record)
             self._fh.write(msg + "\n")
             self._fh.flush()
             q = _run_queues.get(self.run_id)
             if q is not None:
-                q.put(msg)
+                _safe_queue_put(q, msg)
         except Exception:
             pass
 
@@ -99,7 +143,7 @@ def _emit_status(run_id: str, kind: str, payload: dict | str = ""):
         return
     body = payload if isinstance(payload, dict) else {"message": str(payload)}
     body["kind"] = kind
-    q.put("__EVENT__:" + _json.dumps(body, ensure_ascii=False))
+    _safe_queue_put(q, "__EVENT__:" + _json.dumps(body, ensure_ascii=False))
 
 
 # 网络/环境层错误特征：命中任一就把号放回 available（号本身没问题，是环境炸了）
@@ -233,7 +277,10 @@ def _do_register(
             otp_sec = int(options.get("otp_timeout") or 0)
         except (TypeError, ValueError):
             otp_sec = 0
-        env_overrides["OTP_TIMEOUT"] = str(max(120, otp_sec or 180))
+        env_overrides["OTP_TIMEOUT"] = str(max(90, otp_sec or 90))
+        env_overrides.setdefault("OTP_GRAPH_TIMEOUT", "70")
+        env_overrides.setdefault("OTP_IMAP_TIMEOUT", "25")
+        env_overrides.setdefault("OTP_POLL_INTERVAL", "1.5")
         # 用户不要 refresh_token → 直接跳过 Codex OAuth（每次都失败浪费 ~10s + 一堆告警）
         if not options.get("want_refresh_token", False):
             env_overrides["SKIP_OAUTH_TOKEN_EXCHANGE"] = "1"
@@ -348,23 +395,46 @@ def _do_register(
                 logging.getLogger("registrar").warning(f"[register] account_callback 异常: {e}")
             return {}
 
-        flow = AuthFlow(
-            cfg,
-            sms_callback=_build_sms_callback(run_id),
-            env_overrides=env_overrides,
-            on_password=_save_password_early,
-            on_session_ready=_bind_2fa_hook if options.get("want_2fa") else None,
-            account_callback=_account_callback_for_flow,
+        registration_driver = (
+            str(options.get("registration_driver") or "chatgpt").strip().lower()
         )
+        flow = None
         _emit_status(run_id, "phase", {"phase": "starting", "email": email})
-        logging.getLogger("registrar").info(f"[register] 开始: {email}")
+        logging.getLogger("registrar").info(
+            f"[register] 开始: {email} driver={registration_driver}"
+        )
 
         partial = False
         d: dict
+        if registration_driver == "platform":
+            from .platform_register_flow import run_platform_registration
+
+            def _platform_phase(phase: str, payload: dict) -> None:
+                _emit_status(run_id, "phase", {"phase": phase, **payload})
+
+            d = run_platform_registration(
+                email=email,
+                proxy=cfg.proxy,
+                mail_provider=mail,
+                otp_timeout=otp_sec or 180,
+                emit_phase=_platform_phase,
+            )
+        else:
+            flow = AuthFlow(
+                cfg,
+                sms_callback=_build_sms_callback(run_id),
+                env_overrides=env_overrides,
+                on_password=_save_password_early,
+                on_session_ready=_bind_2fa_hook if options.get("want_2fa") else None,
+                account_callback=_account_callback_for_flow,
+            )
         try:
-            result = flow.run_register(mail)
-            d = result.to_dict()
+            if flow is not None:
+                result = flow.run_register(mail)
+                d = result.to_dict()
         except RuntimeError as e:
+            if flow is None:
+                raise
             # 部分凭证也算成功（OTP 验证通过 + create_account 成功 → flow.result 有 token）
             d = flow.result.to_dict()
             need_access = options.get("want_access_token", True)
@@ -441,7 +511,7 @@ def _do_register(
         #   失败仅告警、绝不废掉已注册成功的号；secret 一次性下发，成功即随 d 落库+推前端。
         #   ⚠️ 入口条件**不查密码**：快路径只要 access_token。密码只是慢路径
         #      （重走 login 链）的前提，所以判断挪到回落那一步再做。
-        if options.get("want_2fa"):
+        if options.get("want_2fa") and registration_driver != "platform":
             _emit_status(run_id, "phase", {"phase": "binding_2fa", "email": d.get("email")})
             try:
                 from .two_factor import bind_totp_2fa, bind_totp_2fa_inline
@@ -450,14 +520,22 @@ def _do_register(
                 if not tinfo:
                     tinfo = bind_totp_2fa_inline(flow, full.get("access_token", ""))
                 if not (tinfo and tinfo.get("secret")):
-                    # 慢路径要拿密码重登一次，没密码就只能到此为止
-                    if (d.get("password") or "").strip():
+                    # 慢路径要拿密码重登一次（~40s + PoW + 再收一封码）。
+                    # 批量全链路默认跳过：号已经注册成功，为绑 2FA 再卡 40s
+                    # 会把吞吐打回「合并直注册之前」那种体感。单号 WebUI 仍可
+                    # 显式 allow_2fa_slow_fallback=true。
+                    allow_slow = bool(options.get("allow_2fa_slow_fallback"))
+                    if allow_slow and (d.get("password") or "").strip():
                         logging.getLogger("registrar").info(
                             "[register] 2FA 快路径未成，回落重走登录链..."
                         )
                         tinfo = bind_totp_2fa(
                             cfg, d.get("email", ""), d.get("password", ""),
                             mail_provider=mail, env_overrides=env_overrides,
+                        )
+                    elif not allow_slow:
+                        logging.getLogger("registrar").warning(
+                            "[register] 2FA 快路径未成，批量跳过慢路径（~40s）"
                         )
                     else:
                         logging.getLogger("registrar").warning(
@@ -487,7 +565,8 @@ def _do_register(
             db.mark_done(email)
 
         # ─ 可选：导出到 CPA / SUB2API 面板（仅勾选启用时才执行） ─
-        _try_export_to_panels(run_id, d)
+        if not options.get("defer_panel_export"):
+            _try_export_to_panels(run_id, d, options)
 
         result_summary = {
             "email": d.get("email"),
@@ -526,11 +605,12 @@ def _do_register(
         #    不打出来的话这个号就成了谁也登不进去的孤儿。这里只写日志不落库，
         #    避免把没有任何 token 的半成品塞进「注册结果」表里。
         try:
-            _pw = (flow.result.password or "").strip()
-            if _pw:
-                logging.getLogger("registrar").error(
-                    f"[register] 该号已生成密码，请自行留存: {flow.result.email or email} / {_pw}"
-                )
+            if flow is not None:
+                _pw = (flow.result.password or "").strip()
+                if _pw:
+                    logging.getLogger("registrar").error(
+                        f"[register] 该号已生成密码，请自行留存: {flow.result.email or email} / {_pw}"
+                    )
         except Exception:
             pass  # flow 还没建出来（异常发生在 AuthFlow 之前），没密码可救
         if category != "account":
@@ -563,6 +643,12 @@ def _do_register(
         _emit_status(run_id, "error", {"message": err, "category": category})
 
     finally:
+        # 显式关闭 curl_cffi / requests HTTP 会话，避免 libcurl 底层句柄与缓冲区在多线程下滞留
+        try:
+            if flow is not None and getattr(flow, "session", None) is not None:
+                flow.session.close()
+        except Exception:
+            pass
         if proxy_cell is not None:
             try:
                 from proxy_pool import finish_proxy_run
@@ -582,16 +668,19 @@ def _do_register(
             handler.close()
         except Exception:
             pass
-        q = _run_queues.get(run_id)
-        if q is not None:
-            q.put(None)  # sentinel: 流结束
+        with _lock:
+            q = _run_queues.get(run_id)
+            if q is not None:
+                _safe_queue_put(q, None)  # sentinel: 流结束
+                _run_queue_finished_at[run_id] = time.time()
+        _prune_finished_run_queues()
         # 线程标记清掉。理论上线程跑完就回收了，但 threading.local 是绑在
         # 线程对象上的，万一以后换成线程池复用线程，残留的 run_id 会让下一个
         # 任务的日志全被投递到上一个 run 的（已关闭的）文件里去。
         _current_run.run_id = None
 
 
-def _try_export_to_panels(run_id: str, cred: dict) -> None:
+def _try_export_to_panels(run_id: str, cred: dict, options: dict | None = None) -> None:
     """注册完成后把凭证推送到「推送目标」里的一个渠道。
 
     策略（见计划决策 42）：按 weight 随机选一个 enabled 目标，默认全为 1 即 1:1。
@@ -613,7 +702,9 @@ def _try_export_to_panels(run_id: str, cred: dict) -> None:
             pass
 
     try:
-        target = db.pick_push_target()
+        from . import pool_balance
+
+        target = pool_balance.pick_push_target()
     except Exception as e:
         explog.warning(f"[export] 读取推送目标失败: {e}")
         return
@@ -624,6 +715,12 @@ def _try_export_to_panels(run_id: str, cred: dict) -> None:
 
     email = str(cred.get("email") or "").strip()
     _log(f"选中推送目标: {target.get('name')} ({target.get('type')}) 权重={target.get('weight')}")
+
+    opt = options or {}
+    if opt.get("chatgpt2api_sync_after_import") is False:
+        target = {**target, "sync_after_import": False}
+    elif opt.get("chatgpt2api_sync_after_import") is True:
+        target = {**target, "sync_after_import": True}
 
     try:
         result = exporter.run_exports_to_target(cred, target, log_fn=_log)
@@ -647,6 +744,12 @@ def _try_export_to_panels(run_id: str, cred: dict) -> None:
         explog.warning(f"[export] 写入推送结果失败: {e}")
     try:
         db.record_push_result(int(target.get("id") or 0), ok, message)
+    except Exception:
+        pass
+    try:
+        from . import pool_balance
+
+        pool_balance.record_push_outcome(int(target.get("id") or 0), ok)
     except Exception:
         pass
 
@@ -722,9 +825,10 @@ def start_registration(account: dict, options: dict) -> str:
     log_file = LOG_DIR / f"{run_id}.log"
     db.create_run(run_id, account["email"], str(log_file))
 
-    q: queue.Queue = queue.Queue()
+    q: queue.Queue = queue.Queue(maxsize=_RUN_QUEUE_MAX_ITEMS)
     with _lock:
         _run_queues[run_id] = q
+    _prune_finished_run_queues()
 
     th = threading.Thread(
         target=_do_register,
@@ -743,3 +847,4 @@ def get_run_queue(run_id: str) -> Optional[queue.Queue]:
 def remove_run_queue(run_id: str) -> None:
     with _lock:
         _run_queues.pop(run_id, None)
+        _run_queue_finished_at.pop(run_id, None)

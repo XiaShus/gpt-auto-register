@@ -8,10 +8,12 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent
 SECRETS_PATH = ROOT / ".bench-secrets.env"
 
-# 与 register-matrix-20261012 一致；UK 已在 proxy_pool 排除
+# 与 2026-11-30 18 格 × 25 样本 + 2,012 生产样本矩阵一致：
+# ZooProxy 整体 71.4%（干净 82.1%，CURL 断连仅 0.3%），显著优于 IPWO（43.0%，CURL 断连 20%）。
+# 默认纯走 ZooProxy 9 个 T0/T1 黄金地区格；IPWO 保留凭据按需手动开启。
 OPTIMAL_PROXY: dict[str, Any] = {
     "zooproxy_enabled": True,
-    "ipwo_enabled": True,
+    "ipwo_enabled": False,
     "zooproxy_mode": "gateway",
     "zooproxy_gateway_host": "us-eu.zooproxy.com:5000",
     "zooproxy_gateway_session_minutes": 10,
@@ -20,23 +22,23 @@ OPTIMAL_PROXY: dict[str, Any] = {
     "ipwo_scheme": "http",
     "ipwo_session_minutes": 10,
     "ipwo_probe_attempts": 6,
-    "ipwo_zone": "NA",
+    "ipwo_zone": "DE",
     "proxy_multi_country": True,
-    "proxy_countries_zoo": "FR,JP,BR,CA,DE,NA,US",
-    "proxy_countries_ipwo": "BR,DE,NA,FR,JP,US",
+    "proxy_countries_zoo": "DE,NL,BR,SE,FR,JP,ES,US,SG",
+    "proxy_countries_ipwo": "DE,CA,US",
     "proxy_dual_mode": "split_workers",
     "proxy_balance_fallback_attempts": 6,
-    # 每格（厂商×国家）在途 run 上限。13 个格子 × 5 = 65 个并发槽，
-    # 支撑 concurrency=44 而不出现「全格满负载→退化兜底」。
-    "proxy_max_in_flight_per_cell": 5,
+    # 9 个 ZooProxy 黄金格 × 10 = 90 槽，稳稳支撑 45 并发且单格不拥挤。
+    "proxy_max_in_flight_per_cell": 10,
     "auto_resume_on_network": True,
-    "auto_resume_delay_seconds": 90.0,
+    "auto_resume_delay_seconds": 45.0,
     "zooproxy_fail_sleep": 15.0,
-    "cool_down_seconds": 5.0,
-    "concurrency": 44,
+    "cool_down_seconds": 1.5,
+    "concurrency": 45,
     "otp_timeout": 180,
+    # 只作用于 CF 临时邮 wait_for_otp；Outlook Graph/IMAP 不走这个槽。
     "mail_otp_per_domain": 4,
-    "otp_circuit_break_threshold": 8,
+    "otp_circuit_break_threshold": 80,
     "otp_circuit_resume_seconds": 120.0,
 }
 
@@ -75,7 +77,8 @@ def apply_optimal_proxy_options(options: dict[str, Any] | None) -> dict[str, Any
     if zoo_pwd is not None and not (out.get("zooproxy_gateway_password") or "").strip():
         out["zooproxy_gateway_password"] = zoo_pwd
     if (out.get("zooproxy_gateway_password") or "").strip():
-        out["zooproxy_enabled"] = True
+        if (options is None or "zooproxy_enabled" not in options) and OPTIMAL_PROXY.get("zooproxy_enabled", True):
+            out["zooproxy_enabled"] = True
 
     ipwo_raw = (sec.get("IPWO_USERNAME") or out.get("ipwo_username") or "").strip()
     ipwo_base = _ipwo_username_base(ipwo_raw)
@@ -85,7 +88,8 @@ def apply_optimal_proxy_options(options: dict[str, Any] | None) -> dict[str, Any
     if ipwo_pwd is not None and not (out.get("ipwo_password") or "").strip():
         out["ipwo_password"] = ipwo_pwd
     if (out.get("ipwo_username") or "").strip():
-        out["ipwo_enabled"] = True
+        if (options is None or "ipwo_enabled" not in options) and OPTIMAL_PROXY.get("ipwo_enabled", False):
+            out["ipwo_enabled"] = True
 
     if sec.get("IPWO_HOST"):
         out["ipwo_host"] = sec["IPWO_HOST"]
@@ -98,6 +102,9 @@ def apply_optimal_proxy_options(options: dict[str, Any] | None) -> dict[str, Any
 _AUTO_CLIENT_KEEP = (
     "target_count",
     "want_2fa",
+    "registration_driver",
+    "defer_panel_export",
+    "chatgpt2api_sync_after_import",
     "want_access_token",
     "want_session_token",
     "want_refresh_token",
@@ -111,6 +118,14 @@ _AUTO_CLIENT_KEEP = (
     "concurrency",
     "otp_timeout",
     "proxy_max_in_flight_per_cell",
+    "cool_down_seconds",
+    "proxy_countries_ipwo",
+    "proxy_countries_zoo",
+    "ipwo_zone",
+    "ipwo_enabled",
+    "zooproxy_enabled",
+    "otp_circuit_break_threshold",
+    "mail_otp_per_domain",
 )
 
 # 这些键在请求里为 0 时表示「没填」，应当回落到预设值而不是真的设成 0。
@@ -131,6 +146,9 @@ def apply_for_auto_loop(client: dict[str, Any] | None) -> dict[str, Any]:
         # proxy_max_in_flight_per_cell，就会被 0 覆盖成 _max_in_flight 的
         # 兜底上限 2，把并发死死卡在 26。
         if k in _ZERO_MEANS_UNSET and not v:
+            continue
+        # 国家列表空串 = 没填，别把 OPTIMAL 冲掉。
+        if k in ("proxy_countries_ipwo", "proxy_countries_zoo") and not str(v).strip():
             continue
         out[k] = v
     return apply_optimal_proxy_options(out)

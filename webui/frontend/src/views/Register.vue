@@ -1,5 +1,5 @@
 <script setup>
-import { onActivated, ref } from 'vue'
+import { onActivated, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import { ElMessage } from 'element-plus'
@@ -27,6 +27,13 @@ onActivated(() => {
   if (route.query.email) regEmail.value = String(route.query.email)
 })
 
+watch(() => form.value.registrationDriver, (v) => {
+  if (v === 'platform') {
+    form.value.wantRefreshToken = true
+    form.value.want2fa = false
+  }
+})
+
 async function run() {
   starting.value = true
   runtime.clearLogs()
@@ -35,11 +42,12 @@ async function run() {
     const r = await startRegister({
       email: regEmail.value.trim() || null,
       proxy: proxyText(form.value),
+      registration_driver: form.value.registrationDriver || 'chatgpt',
       otp_timeout: parseInt(form.value.otpTimeout, 10) || 10,
       want_access_token: true,
-      want_session_token: true,
-      want_refresh_token: form.value.wantRefreshToken,
-      want_2fa: form.value.want2fa,
+      want_session_token: form.value.registrationDriver !== 'platform',
+      want_refresh_token: form.value.wantRefreshToken || form.value.registrationDriver === 'platform',
+      want_2fa: form.value.registrationDriver === 'platform' ? false : form.value.want2fa,
       zooproxy_enabled: form.value.zooproxyEnabled,
       zooproxy_mode: form.value.zooproxyMode,
       zooproxy_api_url: form.value.zooproxyApiUrl,
@@ -92,6 +100,16 @@ async function copyField(email, field) {
           <el-form label-position="top">
             <el-form-item label="邮箱（留空 = 自动 claim 下一个 available）">
               <el-input v-model="regEmail" placeholder="留空 = 自动选号 / 或填指定邮箱" clearable />
+            </el-form-item>
+            <el-form-item label="注册模式">
+              <el-radio-group v-model="form.registrationDriver">
+                <el-radio value="chatgpt">ChatGPT 全链路</el-radio>
+                <el-radio value="platform">Platform 直注册（Codex RT）</el-radio>
+              </el-radio-group>
+              <div v-if="form.registrationDriver === 'platform'" class="hint" style="margin-top: 6px">
+                走 platform.openai.com OAuth，当场拿 refresh_token；服务器需部署 cf2（或 CF2_ROOT）。
+                默认不开 2FA、不取 session_token。
+              </div>
             </el-form-item>
             <el-form-item label="ZooProxy 动态 IP">
               <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 8px">

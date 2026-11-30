@@ -23,12 +23,7 @@ _SAFARI_VERSIONS = [
         "webkit_ver": "605.1.15",
         "macos_versions": ["10_15_7"],  # Apple 从 macOS 11 起冻结 UA 中的版本号
     },
-    {
-        "impersonate": "safari260",
-        "safari_ver": "26.0",
-        "webkit_ver": "605.1.15",
-        "macos_versions": ["10_15_7"],  # macOS Tahoe，UA 仍冻结为 10_15_7
-    },
+    # 注：safari260 已移除 —— 2026-11 实测 88.3% 触发 Cloudflare 403 / warmup 拿不到 oai-did。
 ]
 
 _MAC_SCREENS = [
@@ -51,12 +46,7 @@ _IOS_SAFARI_VERSIONS = [
     },
     # 注：safari18_4_ios 已移除 —— curl_cffi 0.16.3 的枚举里有它，但底层
     # libcurl 实际请求时抛 ImpersonateError("is not supported")，整轮直接报废。
-    {
-        "impersonate": "safari260_ios",
-        "safari_ver": "26.0",
-        "webkit_ver": "605.1.15",
-        "ios_versions": ["26_0", "26_1"],
-    },
+    # 注：safari260_ios 已移除 —— 2026-11 实测 96.1% 触发 Cloudflare 403 / warmup 失败（0% 成功率）。
 ]
 
 _IPHONE_SCREENS = [
@@ -353,11 +343,12 @@ _LANGUAGES = [
     ("en-US", "en-US,en;q=0.9,ja;q=0.8"),
 ]
 
+# 注：firefox144/147 实测 ~30.8% 被 Cloudflare 403 拦截，权重归零，
+# 仅保留 0% authorize CF403 的 chrome146/150 + safari18_0/18_0_ios。
 _BROWSER_WEIGHTS = [
     ("mac_safari", 30),
     ("ios_safari", 15),
-    ("chrome",     35),
-    ("firefox",    20),
+    ("chrome",     55),
 ]
 
 _BROWSER_TYPES = [t for t, _ in _BROWSER_WEIGHTS]

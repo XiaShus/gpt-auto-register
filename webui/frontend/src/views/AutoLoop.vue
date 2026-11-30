@@ -1,5 +1,5 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import { ElMessage } from 'element-plus'
@@ -32,19 +32,27 @@ const stateType = computed(() => ({
 
 const workers = computed(() => Array.isArray(autoStatus.value.workers) ? autoStatus.value.workers : [])
 
+watch(() => form.value.registrationDriver, (v) => {
+  if (v === 'platform') {
+    form.value.wantRefreshToken = true
+    form.value.autoWant2fa = false
+  }
+})
+
 async function start() {
   try {
     await autoStart({
       proxy: proxyText(form.value),
       proxy_pool: proxyStore.text,
       concurrency: parseInt(form.value.autoConcurrency, 10) || 1,
+      registration_driver: form.value.registrationDriver || 'chatgpt',
       otp_timeout: parseInt(form.value.otpTimeout, 10) || 10,
       want_access_token: true,
-      want_session_token: true,
-      want_refresh_token: form.value.wantRefreshToken,
+      want_session_token: form.value.registrationDriver !== 'platform',
+      want_refresh_token: form.value.wantRefreshToken || form.value.registrationDriver === 'platform',
       cool_down_seconds: parseFloat(form.value.autoCoolDown) || 0,
       target_count: parseInt(form.value.autoTargetCount, 10) || 0,
-      want_2fa: form.value.autoWant2fa,
+      want_2fa: form.value.registrationDriver === 'platform' ? false : form.value.autoWant2fa,
       zooproxy_enabled: form.value.zooproxyEnabled,
       zooproxy_mode: form.value.zooproxyMode,
       zooproxy_api_url: form.value.zooproxyApiUrl,
@@ -80,6 +88,16 @@ async function call(fn, name) {
   <div class="page">
     <el-card shadow="never" style="margin-bottom: 16px">
       <template #header><span class="section-title" style="margin: 0">全自动批量注册</span></template>
+
+      <el-form-item label="注册模式" style="margin-bottom: 12px">
+        <el-radio-group v-model="form.registrationDriver">
+          <el-radio value="chatgpt">ChatGPT 全链路</el-radio>
+          <el-radio value="platform">Platform 直注册（Codex RT）</el-radio>
+        </el-radio-group>
+        <div v-if="form.registrationDriver === 'platform'" class="hint" style="margin-top: 6px">
+          批量同样走 cf2 Platform OAuth；默认抓 Codex refresh_token，不绑 2FA。
+        </div>
+      </el-form-item>
 
       <el-space wrap :size="16" style="margin-bottom: 12px">
         <el-form-item label="并发" style="margin: 0">

@@ -19,6 +19,8 @@ const defaults = {
   want2fa: true,
   autoWant2fa: true,
   wantRefreshToken: false,
+  // chatgpt=原 ChatGPT 全链路；platform=Platform OAuth 直注册（依赖服务器上 cf2）
+  registrationDriver: 'chatgpt',
   zooproxyEnabled: true,
   zooproxyMode: 'gateway',
   zooproxyApiUrl:

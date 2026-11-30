@@ -155,7 +155,9 @@ def _check_from_domain(from_str: str) -> bool:
     from_lower = from_str.lower()
     if not any(d in from_lower for d in _FROM_DOMAINS):
         return False
-    if "tm1.openai" in from_lower:
+    # email.openai.com 为营销/活动邮件域，正文偶含 6 位数字易误匹配为验证码；
+    # tm1.openai.com 现已恢复为 OpenAI 主力 OTP 发件通道（otp@tm1.openai.com），不再拦截。
+    if "email.openai" in from_lower:
         return False
     return True
 
@@ -171,12 +173,15 @@ def fetch_otp_via_graph(
     threshold_ts: float = 0,
     deadline: float = 0,
     target_email: str = "",
+    poll_interval: float = 4.0,
+    exclude_codes: Optional[set[str] | list[str] | tuple[str, ...]] = None,
 ) -> str:
     """Graph API 轮询取 OTP。成功返回 6 位 OTP，认证失败抛 FatalOutlookMailError。"""
     if not deadline:
-        deadline = time.time() + max(60, timeout)
+        deadline = time.time() + max(5, timeout)
     if not threshold_ts:
         threshold_ts = time.time() - 300
+    excluded = {str(c).strip() for c in (exclude_codes or ()) if c}
 
     data = _request_access_token(refresh_token, client_id, GRAPH_SCOPE)
     access_token = data["access_token"]
@@ -267,14 +272,14 @@ def fetch_otp_via_graph(
                     body_content = msg.get("bodyPreview", "")
 
                 otp = _extract_otp_from_html(body_content)
-                if otp:
+                if otp and otp not in excluded:
                     logger.info(
                         f"[outlook-graph] {email_addr} OTP={otp} folder={folder}"
                     )
                     return otp
 
         token_refreshed = False
-        time.sleep(4)
+        time.sleep(max(0.5, float(poll_interval)))
 
     raise TimeoutError(f"outlook Graph OTP timeout for {email_addr}")
 
@@ -308,13 +313,15 @@ def fetch_otp_via_imap(
     threshold_ts: float = 0,
     deadline: float = 0,
     target_email: str = "",
+    exclude_codes: Optional[set[str] | list[str] | tuple[str, ...]] = None,
 ) -> str:
     """IMAP 轮询取 OTP（XOAUTH2 优先 + 密码兜底，双服务器轮询）。"""
     global _BASIC_AUTH_DISABLED_GLOBALLY
     if not deadline:
-        deadline = time.time() + max(60, timeout)
+        deadline = time.time() + max(5, timeout)
     if not threshold_ts:
         threshold_ts = time.time() - 300
+    excluded = {str(c).strip() for c in (exclude_codes or ()) if c}
 
     seen: set = set()
     cached_token: str = ""
@@ -488,7 +495,7 @@ def fetch_otp_via_imap(
                             except Exception:
                                 continue
                     otp = _extract_otp_from_html(text_body)
-                    if otp:
+                    if otp and otp not in excluded:
                         logger.info(
                             f"[outlook-imap] {email_addr} OTP={otp} "
                             f"folder={folder!r}"
@@ -622,9 +629,27 @@ class OutlookMailProvider(MailProvider):
         email_addr: str,
         timeout: int = 120,
         issued_after: Optional[float] = None,
+        *,
+        graph_timeout: Optional[int] = None,
+        imap_timeout: Optional[int] = None,
+        poll_interval: float = 1.5,
+        exclude_codes: Optional[set[str] | list[str] | tuple[str, ...]] = None,
+        leeway: float = 5.0,
     ) -> str:
         method_timeout = max(1, int(timeout))
-        strict_threshold = (issued_after - 5) if issued_after else (time.time() - 5)
+        # 未显式传预算时与 Platform 直注册对齐：Graph 70s + IMAP 25s。
+        # 以前默认 Graph=timeout、IMAP=timeout，180+180 会把全链路 worker 卡死。
+        g_timeout = max(
+            1,
+            int(graph_timeout if graph_timeout is not None else min(70, method_timeout)),
+        )
+        i_timeout = (
+            max(0, int(imap_timeout))
+            if imap_timeout is not None
+            else min(25, max(15, method_timeout // 4))
+        )
+        leeway_s = max(0.0, float(leeway))
+        strict_threshold = (issued_after - leeway_s) if issued_after else (time.time() - leeway_s)
 
         has_oauth = bool(self.client_id and self.refresh_token)
         has_password = bool(self.password)
@@ -632,28 +657,38 @@ class OutlookMailProvider(MailProvider):
 
         if has_oauth:
             try:
+                imap_hint = "Y" if i_timeout > 0 else "N"
                 logger.info(
                     f"[mail] Graph API 取 OTP -> {email_addr} "
-                    f"(timeout={method_timeout}s, IMAP兜底=Y)"
+                    f"(timeout={g_timeout}s, IMAP兜底={imap_hint}, poll={poll_interval}s)"
                 )
                 return fetch_otp_via_graph(
                     self.email,
                     self.refresh_token,
                     self.client_id,
-                    deadline=time.time() + method_timeout,
+                    deadline=time.time() + g_timeout,
                     threshold_ts=strict_threshold,
                     target_email=email_addr,
+                    poll_interval=poll_interval,
+                    exclude_codes=exclude_codes,
                 )
             except Exception as e:
                 graph_error = e
+                if i_timeout <= 0:
+                    raise
                 logger.warning(
                     f"[mail] Graph 失败 ({type(e).__name__}: {e})，"
-                    f"切换 IMAP (timeout={method_timeout}s)"
+                    f"切换 IMAP (timeout={i_timeout}s)"
                 )
+
+        if i_timeout <= 0:
+            if graph_error is not None:
+                raise graph_error
+            raise TimeoutError(f"outlook OTP timeout for {email_addr}")
 
         logger.info(
             f"[mail] IMAP 取 OTP -> {email_addr} "
-            f"(timeout={method_timeout}s, "
+            f"(timeout={i_timeout}s, "
             f"xoauth2={'Y' if has_oauth else 'N'} "
             f"password={'Y' if has_password else 'N'})"
         )
@@ -663,9 +698,10 @@ class OutlookMailProvider(MailProvider):
                 self.refresh_token,
                 self.client_id,
                 password=self.password if has_password else "",
-                timeout=method_timeout,
+                timeout=i_timeout,
                 threshold_ts=strict_threshold,
                 target_email=email_addr,
+                exclude_codes=exclude_codes,
             )
         except Exception as e:
             if graph_error is not None:

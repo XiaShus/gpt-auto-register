@@ -26,6 +26,12 @@ export const deletePushTarget = (id) => http.delete(`/api/push-targets/${id}`)
 export const testPushTarget = (id) => http.post(`/api/push-targets/${id}/test`)
 export const retryPendingPush = (payload) => http.post('/api/push-targets/retry', payload)
 
+// ──────────────── 额度巡检补号 ────────────────
+export const quotaGuardStatus = () => http.get('/api/quota-guard/status')
+export const quotaGuardConfig = (payload) => http.post('/api/quota-guard/config', payload)
+export const quotaGuardProbe = () => http.post('/api/quota-guard/probe')
+export const quotaGuardRunOnce = () => http.post('/api/quota-guard/run-once')
+
 // ──────────────── 自动导出配置 (CPA / SUB2API) ────────────────
 export const getExportConfig = () => http.get('/api/settings/export')
 export const saveExportConfig = (payload) => http.post('/api/settings/export', payload)

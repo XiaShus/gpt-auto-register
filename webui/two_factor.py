@@ -39,9 +39,19 @@ from pathlib import Path
 
 # 项目根（gpt-outlook-register/）加入 sys.path，便于 import config / auth_flow。
 # registrar 载入时已插过一次，这里再兜底一次，保证 two_factor 可被单独 import。
+# 同进程若先跑过 cf2 Platform，sys.path / sys.modules 里的 `config` 会指向
+# /opt/cf2/config 包，这里必须把本仓根插到最前并丢掉 cf2 的缓存。
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+_root_s = str(ROOT)
+if _root_s in sys.path:
+    sys.path.remove(_root_s)
+sys.path.insert(0, _root_s)
+_cfg = sys.modules.get("config")
+_cfg_file = str(getattr(_cfg, "__file__", "") or "")
+if _cfg is not None and ("/cf2/" in _cfg_file.replace("\\", "/") or getattr(_cfg, "__path__", None)):
+    for _k in list(sys.modules):
+        if _k == "config" or _k.startswith("config."):
+            sys.modules.pop(_k, None)
 
 from config import Config  # noqa: E402
 from auth_flow import AuthFlow  # noqa: E402
