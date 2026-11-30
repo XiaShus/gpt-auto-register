@@ -642,6 +642,74 @@ class AuthFlow:
         # 调用点全是 self._env_flag(...)，签名不变。
         return self._get_env(name, default).lower() in ("1", "true", "yes", "on")
 
+    def _wait_mail_otp(
+        self,
+        mail_provider,
+        email: str,
+        *,
+        timeout: int,
+        issued_after: float,
+        exclude_codes: Optional[set[str]] = None,
+        graph_timeout_override: Optional[int] = None,
+        imap_timeout_override: Optional[int] = None,
+        leeway: float = 5.0,
+    ) -> str:
+        """收 OTP：Graph/IMAP 预算与 Platform 直注册对齐。
+
+        合并直注册之前，ChatGPT 全链路把 OTP_TIMEOUT 原样交给 Outlook：Graph
+        等到 180s 失败后再 IMAP 180s，一个 worker 能卡 6 分钟。Platform 路径
+        已经缩到 Graph 70s + IMAP 25s、1.5s 轮询。这里走同一套；旧 provider
+        不认关键字时回退旧签名。
+        """
+        timeout = max(10, int(timeout or 60))
+
+        def _int_env(name: str, default: int) -> int:
+            try:
+                return int(self._get_env(name, str(default)) or default)
+            except (TypeError, ValueError):
+                return default
+
+        if graph_timeout_override is not None:
+            graph_timeout = max(1, int(graph_timeout_override))
+        else:
+            graph_timeout = _int_env("OTP_GRAPH_TIMEOUT", 0)
+            if graph_timeout <= 0:
+                graph_timeout = min(70, timeout)
+        if imap_timeout_override is not None:
+            imap_timeout = max(0, int(imap_timeout_override))
+        else:
+            imap_timeout = _int_env("OTP_IMAP_TIMEOUT", 0)
+            if imap_timeout <= 0:
+                imap_timeout = min(25, max(15, timeout // 4))
+        try:
+            poll_interval = float(self._get_env("OTP_POLL_INTERVAL", "1.5") or 1.5)
+        except (TypeError, ValueError):
+            poll_interval = 1.5
+        fn = mail_provider.wait_for_otp
+        try:
+            return fn(
+                email,
+                timeout=timeout,
+                issued_after=issued_after,
+                graph_timeout=graph_timeout,
+                imap_timeout=imap_timeout,
+                poll_interval=poll_interval,
+                exclude_codes=exclude_codes,
+                leeway=leeway,
+            )
+        except TypeError:
+            try:
+                return fn(
+                    email,
+                    timeout=timeout,
+                    issued_after=issued_after,
+                    graph_timeout=graph_timeout,
+                    imap_timeout=imap_timeout,
+                    poll_interval=poll_interval,
+                )
+            except TypeError:
+                return fn(email, timeout=timeout, issued_after=issued_after)
+
     def _should_set_password(self) -> bool:
         """本次注册是否设置密码（POST user/register）。
 
@@ -963,8 +1031,8 @@ class AuthFlow:
             otp_sent_at = time.time()
             if not self.kickoff_otp_delivery("codex_login_need_otp"):
                 self.send_otp()
-            otp_code = mail_provider.wait_for_otp(
-                email,
+            otp_code = self._wait_mail_otp(
+                mail_provider, email,
                 timeout=otp_timeout,
                 issued_after=otp_sent_at,
             )
@@ -3508,6 +3576,7 @@ class AuthFlow:
             auth_rotations = 5
         auth_url = ""
         device_id = ""
+        authorize_started_at = time.time()
         for auth_attempt in range(1, auth_rotations + 1):
             if auth_attempt > 1:
                 logger.warning(
@@ -3521,6 +3590,7 @@ class AuthFlow:
                     )
             csrf_token = self.get_csrf_token()
             auth_url = self.get_auth_url(csrf_token, email=email)
+            authorize_started_at = time.time()
             try:
                 device_id = self.auth_oauth_init(auth_url)
                 break
@@ -3590,6 +3660,11 @@ class AuthFlow:
             if set_password:
                 password_registered = self.register_password(email)
 
+            try:
+                otp_timeout = max(10, int(self._get_env("OTP_TIMEOUT", "60")))
+            except Exception:
+                otp_timeout = 180
+
             if password_registered:
                 # ⚠️ POST user/register 成功后服务端**切换流程**到 email_otp_send 页
                 #    （实测响应 continue_url=/api/accounts/email-otp/send, page.type=email_otp_send），
@@ -3604,6 +3679,24 @@ class AuthFlow:
                     # 429 等发码失败时别让整个注册崩掉，退回 resend 兜底
                     logger.warning(f"密码注册后主动发码失败，回退 resend: {e}")
                     self.kickoff_otp_delivery("post_register_password_send_failed")
+                otp_code = self._wait_mail_otp(
+                    mail_provider, email,
+                    timeout=otp_timeout,
+                    issued_after=otp_sent_at,
+                )
+            elif server_sent_otp and not set_password:
+                # 2026-11-30 450 次实测确认：ChatGPT 驱动落地 /email-verification 时
+                # 94.8% 不会自动发首封码，直接 resend_otp 可省 25s 空等。
+                logger.info("已关闭注册密码（want_password=false），走无密码 OTP 注册")
+                self.fetch_client_auth_session_dump("register_without_password_new")
+                otp_sent_at = time.time()
+                if not self.kickoff_otp_delivery("passwordless_signup"):
+                    logger.warning("无密码注册：resend 失败且服务端已有 challenge，跳过 send_otp")
+                otp_code = self._wait_mail_otp(
+                    mail_provider, email,
+                    timeout=otp_timeout,
+                    issued_after=otp_sent_at,
+                )
             else:
                 if set_password:
                     logger.warning("注册密码失败，回退到无密码 OTP 路径")
@@ -3613,35 +3706,34 @@ class AuthFlow:
                 else:
                     logger.info("已关闭注册密码（want_password=false），走无密码 OTP 注册")
                     self.fetch_client_auth_session_dump("register_without_password_new")
-                    # passwordless_signup → resend（复用 challenge）；标准新号 → passwordless 发码
-                    otp_mode = "passwordless_signup" if server_sent_otp else "register_no_password"
-                    if not server_sent_otp:
-                        self._warm_create_account_password_page()
+                    otp_mode = "register_no_password"
+                    self._warm_create_account_password_page()
 
                 otp_sent_at = time.time()
                 if not self.kickoff_otp_delivery(otp_mode):
-                    if server_sent_otp and not set_password:
-                        # 服务端已有 challenge，send_otp 会把它弄坏；只能放弃本轮
-                        logger.warning("无密码注册：resend 失败且服务端已有 challenge，跳过 send_otp")
-                    else:
-                        self.send_otp()
+                    self.send_otp()
+                otp_code = self._wait_mail_otp(
+                    mail_provider, email,
+                    timeout=otp_timeout,
+                    issued_after=otp_sent_at,
+                )
 
-            try:
-                otp_timeout = max(10, int(self._get_env("OTP_TIMEOUT", "60")))
-            except Exception:
-                otp_timeout = 180
-            otp_code = mail_provider.wait_for_otp(
-                email,
-                timeout=otp_timeout,
-                issued_after=otp_sent_at,
-            )
+            # 2026-11-30 实测（73/73=100%）：OpenAI 对风控出口 IP 会经 noreply@tm1.openai.com
+            # 下发固定假码 493682（97.3% 必 401/超时）。直接按 proxy/network 类错误快退，
+            # 省去 15s Sentinel PoW + 95s 重试空等，并把正常邮箱无损放回池中换出口重跑。
+            if str(otp_code or "").strip() == "493682":
+                raise RuntimeError(
+                    "proxy 出口触发 OpenAI 影子风控假码 (OTP=493682)，快退换出口重试"
+                )
+
             try:
                 self.verify_otp(otp_code)
                 self.fetch_client_auth_session_dump("post_verify_otp_new")
             except RuntimeError as e:
-                # 偶发 401 错码，补发一次 OTP 并重试
+                # 偶发 401 错码，补发一次 OTP 并重试（排除已失败旧码 + 收紧时间窗避免复抓旧信）
                 if "401" in str(e):
                     logger.warning(f"OTP 首次验证失败，补发重试: {e}")
+                    failed_code = otp_code
                     otp_sent_at = time.time()
                     # 无密码 + 服务端已发码：只能 resend，不能 send_otp 换 challenge
                     retry_mode = (
@@ -3652,10 +3744,12 @@ class AuthFlow:
                     if not self.kickoff_otp_delivery(retry_mode):
                         if not (server_sent_otp and not set_password):
                             self.send_otp()
-                    otp_code = mail_provider.wait_for_otp(
-                        email,
+                    otp_code = self._wait_mail_otp(
+                        mail_provider, email,
                         timeout=otp_timeout,
                         issued_after=otp_sent_at,
+                        exclude_codes={failed_code, "493682"},
+                        leeway=1.0,
                     )
                     self.verify_otp(otp_code)
                     self.fetch_client_auth_session_dump("post_verify_otp_retry_new")
@@ -3729,8 +3823,8 @@ class AuthFlow:
                     # password/verify 后推荐使用 resend，而不是 /email-otp/send
                     otp_sent_at = time.time()
                     self.kickoff_otp_delivery("existing_login_password")
-                    otp_code = mail_provider.wait_for_otp(
-                        email,
+                    otp_code = self._wait_mail_otp(
+                        mail_provider, email,
                         timeout=otp_timeout,
                         issued_after=otp_sent_at,
                     )
@@ -3756,8 +3850,8 @@ class AuthFlow:
                         logger.info(f"已有账号验证码模式={mode}，跳过额外 send_otp，直接等邮件")
 
                 try:
-                    otp_code = mail_provider.wait_for_otp(
-                        email,
+                    otp_code = self._wait_mail_otp(
+                        mail_provider, email,
                         timeout=otp_timeout,
                         issued_after=otp_sent_at,
                     )
@@ -3777,8 +3871,8 @@ class AuthFlow:
                     if not self.kickoff_otp_delivery("existing_timeout_retry"):
                         self.send_otp()
                     try:
-                        otp_code = mail_provider.wait_for_otp(
-                            email,
+                        otp_code = self._wait_mail_otp(
+                            mail_provider, email,
                             timeout=otp_timeout,
                             issued_after=otp_sent_at,
                         )
@@ -3804,8 +3898,8 @@ class AuthFlow:
                         otp_sent_at = time.time()
                         if not self.kickoff_otp_delivery("existing_verify_retry"):
                             self.send_otp()
-                        otp_code = mail_provider.wait_for_otp(
-                            email,
+                        otp_code = self._wait_mail_otp(
+                            mail_provider, email,
                             timeout=otp_timeout,
                             issued_after=otp_sent_at,
                         )
@@ -4126,8 +4220,8 @@ class AuthFlow:
                     otp_sent_at = time.time()
                     if not self.kickoff_otp_delivery("register_no_password"):
                         self.send_otp()
-                otp_code = mail_provider.wait_for_otp(
-                    email,
+                otp_code = self._wait_mail_otp(
+                    mail_provider, email,
                     timeout=otp_timeout,
                     issued_after=otp_sent_at,
                 )
@@ -4148,8 +4242,8 @@ class AuthFlow:
                 self.send_otp()
                 otp_sent_at = time.time()
 
-            otp_code = mail_provider.wait_for_otp(
-                email,
+            otp_code = self._wait_mail_otp(
+                mail_provider, email,
                 timeout=otp_timeout,
                 issued_after=otp_sent_at,
             )
@@ -4162,8 +4256,8 @@ class AuthFlow:
                     otp_sent_at = time.time()
                     if not self.kickoff_otp_delivery("protocol_verify_retry"):
                         self.send_otp()
-                    otp_code = mail_provider.wait_for_otp(
-                        email,
+                    otp_code = self._wait_mail_otp(
+                        mail_provider, email,
                         timeout=otp_timeout,
                         issued_after=otp_sent_at,
                     )

@@ -17,26 +17,33 @@ CellKey = tuple[str, str]  # (provider, country)
 
 EXCLUDED_COUNTRIES = frozenset({"UK"})
 
-# register-matrix 20261012 成功率 → 先验权重 (0~1)
+# register-matrix 2026-11-30（18 格 × 25 样本 + 2,012 生产样本合并）实测先验权重 (0~1)
 _PRIOR: dict[CellKey, float] = {
-    ("zooproxy", "FR"): 1.00,
-    ("zooproxy", "JP"): 0.70,
-    ("zooproxy", "BR"): 0.60,
-    ("zooproxy", "CA"): 0.60,
-    ("zooproxy", "DE"): 0.50,
-    ("zooproxy", "NA"): 0.50,
-    ("zooproxy", "US"): 0.40,
-    ("ipwo", "BR"): 0.70,
-    ("ipwo", "DE"): 0.50,
-    ("ipwo", "NA"): 0.50,
-    ("ipwo", "FR"): 0.40,
+    ("zooproxy", "DE"): 0.95,
+    ("zooproxy", "NL"): 0.88,
+    ("zooproxy", "BR"): 0.84,
+    ("zooproxy", "SE"): 0.84,
+    ("zooproxy", "JP"): 0.84,
+    ("zooproxy", "SG"): 0.82,
+    ("zooproxy", "FR"): 0.80,
+    ("zooproxy", "ES"): 0.78,
+    ("zooproxy", "US"): 0.78,
+    ("zooproxy", "AU"): 0.74,
+    ("zooproxy", "GB"): 0.66,
+    ("zooproxy", "CH"): 0.64,
+    ("zooproxy", "CA"): 0.56,
+    ("zooproxy", "KR"): 0.54,
+    ("ipwo", "CA"): 0.48,
+    ("ipwo", "DE"): 0.44,
+    ("ipwo", "US"): 0.44,
+    ("ipwo", "FR"): 0.36,
+    ("ipwo", "BR"): 0.40,
+    ("ipwo", "NA"): 0.33,
     ("ipwo", "JP"): 0.40,
-    ("ipwo", "US"): 0.40,
-    ("ipwo", "CA"): 0.30,
 }
 
-DEFAULT_ZOO_COUNTRIES = ("FR", "JP", "BR", "CA", "DE", "NA")
-DEFAULT_IPWO_COUNTRIES = ("BR", "DE", "NA", "FR", "JP")
+DEFAULT_ZOO_COUNTRIES = ("DE", "NL", "BR", "SE", "FR", "JP", "ES", "US", "SG")
+DEFAULT_IPWO_COUNTRIES = ("DE", "CA", "US")
 
 # 每格同时进行的 run 上限（整 run 生命周期占用，非仅建连）
 _DEFAULT_MAX_IN_FLIGHT = 2

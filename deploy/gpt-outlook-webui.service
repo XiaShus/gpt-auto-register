@@ -1,0 +1,21 @@
+[Unit]
+Description=GPT Outlook Register WebUI
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/gpt-outlook-register
+ExecStart=/usr/bin/python3 /opt/gpt-outlook-register/start_webui.py --host 0.0.0.0 --port 8765 --no-browser
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+KillMode=mixed
+Environment=PYTHONUNBUFFERED=1
+Environment=MALLOC_ARENA_MAX=2
+StandardOutput=append:/opt/gpt-outlook-register/webui.log
+StandardError=append:/opt/gpt-outlook-register/webui.log
+
+[Install]
+WantedBy=multi-user.target

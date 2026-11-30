@@ -477,18 +477,28 @@ def reset_failed_to_available() -> int:
 def release_stale_in_use(stale_seconds: float = 1800) -> int:
     """把 claimed_at 超过 N 秒还在 in_use 的号释放回 available。
 
-    场景：上次 webui 强退/进程崩溃，号卡在 in_use 永远不释放。默认 30 分钟。
+    场景：上次 webui 强退/进程崩溃，号卡在 in_use 永远不释放。
+    stale_seconds <= 0 表示立即释放全部 in_use（仅限进程刚启动、无任何在跑 worker 时调用）。
     """
     with _lock:
         con = _conn()
-        cutoff = time.time() - stale_seconds
-        rc = con.execute(
-            "UPDATE outlook_accounts SET status='available', claimed_at=NULL "
-            "WHERE status='in_use' AND (claimed_at IS NULL OR claimed_at < ?)",
-            (cutoff,),
-        )
-        con.commit()
-        return rc.rowcount
+        try:
+            if stale_seconds <= 0:
+                rc = con.execute(
+                    "UPDATE outlook_accounts SET status='available', claimed_at=NULL "
+                    "WHERE status='in_use'"
+                )
+            else:
+                cutoff = time.time() - stale_seconds
+                rc = con.execute(
+                    "UPDATE outlook_accounts SET status='available', claimed_at=NULL "
+                    "WHERE status='in_use' AND (claimed_at IS NULL OR claimed_at < ?)",
+                    (cutoff,),
+                )
+            con.commit()
+            return rc.rowcount
+        finally:
+            con.close()
 
 
 def delete_account(email: str) -> bool:
@@ -534,14 +544,17 @@ def delete_accounts_by_emails(emails: list[str]) -> int:
 
 def stats() -> dict:
     con = _conn()
-    cur = con.execute(
-        "SELECT status, COUNT(*) AS n FROM outlook_accounts GROUP BY status"
-    )
-    out = {"available": 0, "in_use": 0, "done": 0, "failed": 0, "total": 0}
-    for r in cur.fetchall():
-        out[r["status"]] = r["n"]
-        out["total"] += r["n"]
-    return out
+    try:
+        cur = con.execute(
+            "SELECT status, COUNT(*) AS n FROM outlook_accounts GROUP BY status"
+        )
+        out = {"available": 0, "in_use": 0, "done": 0, "failed": 0, "total": 0}
+        for r in cur.fetchall():
+            out[r["status"]] = r["n"]
+            out["total"] += r["n"]
+        return out
+    finally:
+        con.close()
 
 
 # ──────────────────────── 注册结果存储 ────────────────────────
@@ -988,6 +1001,22 @@ def finish_run(run_id: str, status: str, error: str = "", category: str = "") ->
         con.commit()
 
 
+def fail_stale_running_runs(reason: str = "进程重启中断") -> int:
+    """进程刚启动时把上次崩溃遗留的 status='running' 记录收口为 failed，避免 Runs 表残留僵尸行。"""
+    with _lock:
+        con = _conn()
+        try:
+            rc = con.execute(
+                "UPDATE runs SET status='failed', finished_at=?, error=?, error_category='network' "
+                "WHERE status='running'",
+                (time.time(), (reason or "进程重启中断")[:500]),
+            )
+            con.commit()
+            return rc.rowcount
+        finally:
+            con.close()
+
+
 def list_runs(limit: int = 50) -> list[dict]:
     con = _conn()
     cur = con.execute(
@@ -1001,20 +1030,26 @@ def list_runs(limit: int = 50) -> list[dict]:
 
 def get_setting(key: str, default: str = "") -> str:
     con = _conn()
-    cur = con.execute("SELECT value FROM settings WHERE key=?", (key,))
-    row = cur.fetchone()
-    return row["value"] if row else default
+    try:
+        cur = con.execute("SELECT value FROM settings WHERE key=?", (key,))
+        row = cur.fetchone()
+        return row["value"] if row else default
+    finally:
+        con.close()
 
 
 def set_setting(key: str, value) -> None:
     with _lock:
         con = _conn()
-        con.execute(
-            "INSERT INTO settings(key, value) VALUES (?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (key, str(value)),
-        )
-        con.commit()
+        try:
+            con.execute(
+                "INSERT INTO settings(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, str(value)),
+            )
+            con.commit()
+        finally:
+            con.close()
 
 
 # ──────────────────────── 邮箱来源配置 ────────────────────────
@@ -1470,17 +1505,31 @@ def mark_registered_push(email: str, payload: dict) -> None:
         con.close()
 
 
-def list_registered_push_pending(limit: int = 50) -> list[dict]:
+def list_registered_push_pending(
+    limit: int = 50,
+    *,
+    min_created_at: float = 0.0,
+    require_access_token: bool = True,
+) -> list[dict]:
     """列出推送失败或从未推送过的已注册账号。
 
-    判据放在 SQL 里做粗筛（extra_json 不含 '"push"'），再用 Python 精确判定，
-    避免 SQLite JSON1 不一定可用的问题。
+    require_access_token=True（默认）会跳过 save_password_early 留下的无凭证半成品行。
+    min_created_at > 0 时仅捞取该时间戳之后的记录，避免误翻几周前的历史旧号。
     """
     con = _conn()
     try:
+        where: list[str] = []
+        args: list = []
+        if require_access_token:
+            where.append("length(coalesce(access_token, '')) > 0")
+        if min_created_at > 0:
+            where.append("created_at >= ?")
+            args.append(float(min_created_at))
+        where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+        args.append(max(1, int(limit)) * 5)
         rows = con.execute(
-            "SELECT * FROM registered ORDER BY created_at DESC LIMIT ?",
-            (max(1, int(limit)) * 5,),
+            f"SELECT * FROM registered {where_sql} ORDER BY created_at DESC LIMIT ?",
+            args,
         ).fetchall()
     finally:
         con.close()
@@ -1491,6 +1540,8 @@ def list_registered_push_pending(limit: int = 50) -> list[dict]:
             extra = json.loads(item.get("extra_json") or "{}")
         except (TypeError, ValueError):
             extra = {}
+        if isinstance(extra, dict) and extra.get("pending") and not (item.get("access_token") or "").strip():
+            continue
         push = extra.get("push") if isinstance(extra, dict) else None
         if isinstance(push, dict) and push.get("ok"):
             continue
@@ -1498,6 +1549,40 @@ def list_registered_push_pending(limit: int = 50) -> list[dict]:
         if len(pending) >= limit:
             break
     return pending
+
+
+def count_recent_push_results(since_ts: float) -> dict[str, int]:
+    """统计 since_ts 以来带有效凭证的注册账号推送结果分布。"""
+    con = _conn()
+    try:
+        rows = con.execute(
+            "SELECT extra_json FROM registered "
+            "WHERE created_at >= ? AND length(coalesce(access_token, '')) > 0",
+            (float(since_ts),),
+        ).fetchall()
+    finally:
+        con.close()
+    pushed_ok = 0
+    pushed_fail = 0
+    unpushed = 0
+    for row in rows:
+        try:
+            extra = json.loads(row["extra_json"] or "{}")
+        except (TypeError, ValueError):
+            extra = {}
+        push = extra.get("push") if isinstance(extra, dict) else None
+        if not isinstance(push, dict) or "ok" not in push:
+            unpushed += 1
+        elif push.get("ok"):
+            pushed_ok += 1
+        else:
+            pushed_fail += 1
+    return {
+        "total": len(rows),
+        "pushed_ok": pushed_ok,
+        "pushed_fail": pushed_fail,
+        "unpushed": unpushed,
+    }
 
 
 def migrate_legacy_export_targets() -> int:

@@ -882,6 +882,141 @@ def test_chatgpt2api(cfg: dict) -> dict:
     )
 
 
+def fetch_chatgpt2api_quota(target: dict, *, timeout: Optional[float] = None) -> dict:
+    """只读：ChatGPT2API GET /api/dashboard → accounts.total_quota / active。"""
+    api_url = (target.get("url") or target.get("chatgpt2api_url") or "").rstrip("/").strip()
+    admin_key = (target.get("credential") or target.get("chatgpt2api_admin_key") or "").strip()
+    if timeout is not None:
+        eff_timeout = max(1.0, float(timeout))
+    else:
+        eff_timeout = float(target.get("timeout") or target.get("chatgpt2api_timeout") or DEFAULT_TIMEOUT)
+    if not api_url:
+        return {"ok": False, "error": "未配置 URL", "latency_ms": 0}
+    if not admin_key:
+        return {"ok": False, "error": "未配置管理员密钥", "latency_ms": 0}
+    t0 = time.perf_counter()
+    try:
+        cffi = _import_cffi()
+        resp = cffi.get(
+            f"{api_url}/api/dashboard",
+            headers={
+                "Accept": "application/json",
+                "Authorization": f"Bearer {admin_key}",
+            },
+            proxies=None,
+            verify=False,
+            timeout=eff_timeout,
+            impersonate="chrome110",
+        )
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        if resp.status_code in (401, 403):
+            return {"ok": False, "error": f"鉴权失败 HTTP {resp.status_code}", "latency_ms": latency_ms}
+        if resp.status_code != 200:
+            return {
+                "ok": False,
+                "error": f"HTTP {resp.status_code}: {(resp.text or '')[:160]}",
+                "latency_ms": latency_ms,
+            }
+        data = resp.json()
+        if not isinstance(data, dict):
+            return {"ok": False, "error": "响应不是 JSON 对象", "latency_ms": latency_ms}
+        acc = data.get("accounts") if isinstance(data.get("accounts"), dict) else {}
+        rt = data.get("runtime") if isinstance(data.get("runtime"), dict) else {}
+        ops = data.get("operations") if isinstance(data.get("operations"), dict) else {}
+        ranges = data.get("ranges") if isinstance(data.get("ranges"), dict) else {}
+        r24 = ranges.get("24h") if isinstance(ranges.get("24h"), dict) else {}
+        buckets = r24.get("buckets") if isinstance(r24.get("buckets"), list) else []
+
+        curr_bucket = buckets[-1] if buckets and isinstance(buckets[-1], dict) else {}
+        prev_bucket = buckets[-2] if len(buckets) >= 2 and isinstance(buckets[-2], dict) else {}
+
+        curr_label = str(curr_bucket.get("label") or curr_bucket.get("start_at") or "")
+        curr_total = int(curr_bucket.get("total_calls") or 0)
+        curr_ok = int(curr_bucket.get("success_calls") or 0)
+        curr_fail = int(curr_bucket.get("final_failed_calls") or 0)
+        curr_switch = int(curr_bucket.get("switch_count") or 0)
+
+        # 当前小时刚切换、样本不足 20 次时，合并上一小时口径避免 0 样本盲区
+        win_total = curr_total
+        win_ok = curr_ok
+        win_fail = curr_fail
+        win_switch = curr_switch
+        if curr_total < 20 and prev_bucket:
+            win_total += int(prev_bucket.get("total_calls") or 0)
+            win_ok += int(prev_bucket.get("success_calls") or 0)
+            win_fail += int(prev_bucket.get("final_failed_calls") or 0)
+            win_switch += int(prev_bucket.get("switch_count") or 0)
+
+        finished_calls = win_ok + win_fail
+        recent_success_rate = (
+            round(100.0 * win_ok / finished_calls, 2)
+            if finished_calls > 0
+            else float(curr_bucket.get("success_rate") or 100.0)
+        )
+        curr_finished = curr_ok + curr_fail
+        curr_success_rate = (
+            round(100.0 * curr_ok / curr_finished, 2)
+            if curr_finished > 0
+            else float(curr_bucket.get("success_rate") or 100.0)
+        )
+
+        raw_active = int(acc.get("active") or 0)
+        raw_total_quota = int(acc.get("total_quota") or 0)
+        has_selectable = acc.get("selectable_active") is not None
+        if has_selectable:
+            effective_active = max(0, int(acc.get("selectable_active") or 0))
+            effective_quota = max(
+                0,
+                int(
+                    acc.get("selectable_quota")
+                    if acc.get("selectable_quota") is not None
+                    else raw_total_quota
+                ),
+            )
+            zombie_active = max(
+                0,
+                int(
+                    acc.get("zombie_active")
+                    if acc.get("zombie_active") is not None
+                    else max(0, raw_active - effective_active)
+                ),
+            )
+        else:
+            effective_active = raw_active
+            effective_quota = raw_total_quota
+            zombie_active = 0
+
+        return {
+            "ok": True,
+            "total_quota": effective_quota,
+            "active": effective_active,
+            "raw_total_quota": raw_total_quota,
+            "raw_active": raw_active,
+            "zombie_active": zombie_active,
+            "selectable_reported": has_selectable,
+            "limited": int(acc.get("limited") or 0),
+            "abnormal": int(acc.get("abnormal") or 0),
+            "total_accounts": int(acc.get("total") or 0),
+            "active_requests": int(ops.get("active_requests") or 0),
+            "memory_percent": float(rt.get("memory_percent") or 0.0),
+            "process_memory_percent": float(rt.get("process_memory_percent") or 0.0),
+            "curr_hour_label": curr_label,
+            "curr_hour_total_calls": curr_total,
+            "curr_hour_failed_calls": curr_fail,
+            "curr_hour_switch_count": curr_switch,
+            "curr_hour_success_rate": curr_success_rate,
+            "recent_total_calls": win_total,
+            "recent_failed_calls": win_fail,
+            "recent_switch_count": win_switch,
+            "recent_success_rate": recent_success_rate,
+            "recent_switch_recovery_rate": float(curr_bucket.get("switch_recovery_rate") or 100.0),
+            "latency_ms": latency_ms,
+        }
+    except Exception as exc:
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        return {"ok": False, "error": str(exc)[:300], "latency_ms": latency_ms}
+
+
 # ──────────────────────── chat2api-Go（多节点号池） ────────────────────────
 
 
@@ -978,11 +1113,18 @@ def export_to_target(cred: dict, target: dict, *,
             "sub2api_timeout": cfg["timeout"],
         }, log_fn=log_fn)
     if kind == "chatgpt2api":
+        sync_raw = target.get("sync_after_import")
+        if sync_raw is None:
+            sync_after = True
+        elif isinstance(sync_raw, bool):
+            sync_after = sync_raw
+        else:
+            sync_after = str(sync_raw).strip().lower() in ("1", "true", "yes", "on")
         return export_to_chatgpt2api(cred, {
             "chatgpt2api_url": cfg["url"],
             "chatgpt2api_admin_key": cfg["credential"],
             "chatgpt2api_target_group_id": cfg["group_id"] or "",
-            "chatgpt2api_sync_after_import": True,
+            "chatgpt2api_sync_after_import": sync_after,
             "chatgpt2api_timeout": cfg["timeout"],
         }, log_fn=log_fn)
     if kind == "chat2api_go":

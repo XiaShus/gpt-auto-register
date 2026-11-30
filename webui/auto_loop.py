@@ -51,9 +51,12 @@ class AutoLoopState:
 
 
 # 账密被拒 / 欠费不会在 45–90s 内自愈；这类错误自动恢复只会空转熔断。
+# 注：不要把宽泛的 "curl: (97)" 列进来 —— ZooProxy 偶发 "Received invalid version in initial SOCKS5 response"
+# 也属于 curl (97) 瞬时节点抖动，不是鉴权/欠费，列进来会导致整套 auto_loop 永久暂停不再自动恢复。
 _FATAL_PROXY_ENV_HINTS = (
-    "curl: (97)",
     "user was rejected by the socks5",
+    "proxy authentication required",
+    "response 407",
     "response 402",
     "connect tunnel failed, response 402",
     "需要提取的ip数量为0",
@@ -159,16 +162,20 @@ class AutoLoopController:
             except ImportError:
                 pass
             # 解析并发参数
-            self._concurrency = max(1, min(100, int(self._options.get("concurrency") or 1)))
+            # 历史跑过 200；100 是后来误加的硬顶。OTP 熔断也不该按 8 次
+            # 就停整场——那是 CF 临时邮按域限流用的量级，不是 Outlook。
+            self._concurrency = max(1, min(200, int(self._options.get("concurrency") or 1)))
             self._otp_circuit_break_threshold = max(
                 3,
-                int(self._options.get("otp_circuit_break_threshold") or 8),
+                int(self._options.get("otp_circuit_break_threshold") or 80),
             )
             pool_text = self._options.get("proxy_pool") or ""
             self._proxy_pool = _parse_proxy_pool(pool_text)
             # 目标成功数（0=不限量）
             self._target_count = max(0, int(self._options.get("target_count") or 0))
-            default_break = 6 if self._dynamic_proxy_enabled() else 3
+            # 全链路 authorize/warmup 会碰到 Cloudflare 403，6 次就暂停等于
+            # 把吞吐钉死。动态代理下提高到 20，靠换格子自己消化坏 IP。
+            default_break = 20 if self._dynamic_proxy_enabled() else 3
             self._circuit_break_threshold = max(
                 1,
                 int(self._options.get("circuit_break_threshold") or default_break),
@@ -283,6 +290,7 @@ class AutoLoopController:
                 "proxy_pool_size": len(self._proxy_pool),
                 "workers": workers_info,
                 "last_message": self._last_message,
+                "last_break_reason": self._last_break_reason,
                 "pool_stats": stats,
                 "proxy_balance": proxy_balance,
             }
@@ -448,6 +456,7 @@ class AutoLoopController:
             logger.exception(f"manage_loop 异常: {e}")
         finally:
             with self._lock:
+                self._cancel_auto_resume_timer()
                 self._state = AutoLoopState.STOPPED
                 self._worker_status.clear()
                 self._last_message = (
@@ -474,16 +483,25 @@ class AutoLoopController:
                 if self._stop_event.is_set():
                     return
 
-            # 目标数量闸门：已成功 + 在跑的（复用 _worker_status 当在跑数）≥ 目标 → 本 worker 退出
-            # 不新增易泄漏的计数器；_worker_status 已在锁内正常维护，最大限度压低超额
+            # 目标数量闸门：
+            #   1) 真正达到 target_count（registered_ok >= target_count）才退出 worker；
+            #   2) 未达标但在途数已覆盖剩余目标（含少量尾段冗余，防止尾段单号慢拖累或失败无人顶上）时
+            #      短暂等待 0.5s，而不永久 return 杀掉 worker —— 一旦在途某号失败立刻由空余 worker 顶上补位。
+            wait_for_inflight = False
             with self._lock:
-                if self._target_count and (
-                    self._registered_ok + len(self._worker_status) >= self._target_count
-                ):
-                    logger.info(
-                        f"[worker-{worker_id}] 目标 {self._target_count} 已锁定，退出"
-                    )
-                    return
+                if self._target_count:
+                    if self._registered_ok >= self._target_count:
+                        logger.info(
+                            f"[worker-{worker_id}] 目标 {self._target_count} 已达成，退出"
+                        )
+                        return
+                    remaining = self._target_count - self._registered_ok
+                    tail_headroom = min(8, max(2, remaining // 4))
+                    if len(self._worker_status) >= remaining + tail_headroom:
+                        wait_for_inflight = True
+            if wait_for_inflight:
+                time.sleep(0.5)
+                continue
 
             # claim 下一个号。要不要走号池由 provider 的 pooled 决定，
             # 非池化的（CF 这类自己造地址的）用虚拟占位。
@@ -507,6 +525,10 @@ class AutoLoopController:
                 }
             if not account:
                 idle_round += 1
+                if self._options.get("stop_on_empty_pool") and idle_round >= 3:
+                    logger.info(f"[worker-{worker_id}] 号池连续 {idle_round} 次空池，自动退出")
+                    self._set_message("号池已空，本批自动收尾")
+                    return
                 if idle_round == 1:
                     self._set_message(
                         f"worker-{worker_id} 号池空，挂起等待新号（不退出）"
