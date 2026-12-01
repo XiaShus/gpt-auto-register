@@ -25,6 +25,7 @@ import base64
 import hashlib
 import json
 import logging
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
@@ -722,6 +723,49 @@ def build_chatgpt2api_account_item(cred: dict) -> dict:
     return item
 
 
+_CHATGPT2API_DIRECT_GROUP_TOKENS = frozenset({
+    "", "direct", "none", "default", "__ungrouped__",
+})
+_CHATGPT2API_GROUP_RR_LOCK = threading.Lock()
+_CHATGPT2API_GROUP_RR_COUNTERS: dict[str, int] = {}
+
+
+def _parse_chatgpt2api_target_groups(raw: object) -> list[str]:
+    """解析 ChatGPT2API 目标分组配置，支持单组及逗号分隔多组轮询。
+
+    - "" / "direct" -> [""]（不分组，走宿主机直连）
+    - "us-isp-split" -> ["us-isp-split"]（全部进该分组，向后兼容）
+    - "direct,us-isp-split" -> ["", "us-isp-split"]（1:1 交替直连与代理分组）
+    - 支持重复项表达权重（如 "direct,us-isp-split,us-isp-split" = 1:2）
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return [""]
+    groups: list[str] = []
+    for part in text.split(","):
+        token = part.strip()
+        groups.append("" if token.lower() in _CHATGPT2API_DIRECT_GROUP_TOKENS else token)
+    return groups or [""]
+
+
+def _pick_chatgpt2api_target_group(api_url: str, raw_group_spec: object) -> str:
+    """按目标池（api_url）线程安全轮询选择本次导入的 target_group_id。"""
+    groups = _parse_chatgpt2api_target_groups(raw_group_spec)
+    if len(groups) == 1:
+        return groups[0]
+    key = f"{str(api_url or '').rstrip('/').strip().lower()}|{','.join(groups)}"
+    with _CHATGPT2API_GROUP_RR_LOCK:
+        idx = _CHATGPT2API_GROUP_RR_COUNTERS.get(key, 0)
+        _CHATGPT2API_GROUP_RR_COUNTERS[key] = idx + 1
+    return groups[idx % len(groups)]
+
+
+def reset_chatgpt2api_group_rr() -> None:
+    """重置分流轮询计数器（测试使用）。"""
+    with _CHATGPT2API_GROUP_RR_LOCK:
+        _CHATGPT2API_GROUP_RR_COUNTERS.clear()
+
+
 def _chatgpt2api_sync_flag(cfg: dict) -> bool:
     raw = cfg.get("chatgpt2api_sync_after_import")
     if raw is None:
@@ -761,7 +805,9 @@ def export_to_chatgpt2api(cred: dict, cfg: dict, *,
         "sync_after_import": _chatgpt2api_sync_flag(cfg),
         "return_items": False,
     }
-    target_group = str(cfg.get("chatgpt2api_target_group_id") or "").strip()
+    target_group = _pick_chatgpt2api_target_group(
+        api_url, cfg.get("chatgpt2api_target_group_id"),
+    )
     if target_group:
         body["target_group_id"] = target_group
 
@@ -773,11 +819,13 @@ def export_to_chatgpt2api(cred: dict, cfg: dict, *,
     }
 
     last_err = ""
+    group_fallback_used = False
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
             log(
                 f"[ChatGPT2API] 第 {attempt}/{MAX_ATTEMPTS} 次导入 {email} "
-                f"(sync_after_import={body['sync_after_import']})...",
+                f"(group={target_group or 'direct'}, "
+                f"sync_after_import={body['sync_after_import']})...",
                 "info",
             )
             resp = cffi.post(
@@ -806,13 +854,16 @@ def export_to_chatgpt2api(cred: dict, cfg: dict, *,
                 if err_msg and added <= 0 and skipped <= 0:
                     return {"ok": False, "error": err_msg, "email": email}
                 msg = (
-                    f"ChatGPT2API 导入成功 (added={added}, skipped={skipped}, synced={synced})"
+                    f"ChatGPT2API 导入成功 "
+                    f"(group={target_group or 'direct'}, "
+                    f"added={added}, skipped={skipped}, synced={synced})"
                 )
                 log(f"[ChatGPT2API] ✅ {email} {msg}", "ok")
                 return {
                     "ok": True,
                     "email": email,
                     "message": msg,
+                    "target_group_id": target_group,
                     "added": added,
                     "skipped": skipped,
                     "synced": synced,
@@ -832,6 +883,21 @@ def export_to_chatgpt2api(cred: dict, cfg: dict, *,
             except Exception:
                 msg = f"{msg} - {(resp.text or '')[:200]}"
             last_err = msg
+            if (
+                not group_fallback_used
+                and attempt < MAX_ATTEMPTS
+                and resp.status_code in (400, 404)
+                and body.get("target_group_id")
+                and "account group not found" in msg.lower()
+            ):
+                missing_group = body.pop("target_group_id", "")
+                target_group = ""
+                group_fallback_used = True
+                log(
+                    f"[ChatGPT2API] 目标分组 {missing_group!r} 不存在，自动回退默认直连重推",
+                    "warn",
+                )
+                continue
             if attempt < MAX_ATTEMPTS and resp.status_code >= 500:
                 delay = RETRY_DELAYS_S[attempt - 1]
                 log(f"[ChatGPT2API] 第 {attempt} 次失败 ({msg})，{delay:.0f}s 后重试", "warn")
