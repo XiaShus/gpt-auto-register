@@ -761,6 +761,104 @@ class QuotaGuardAndBalanceTests(unittest.TestCase):
         self.assertEqual(snap["zombie_active"], 647)
         self.assertTrue(snap["selectable_reported"])
 
+    def test_chatgpt2api_target_group_round_robin_and_compat(self) -> None:
+        """校验单值向后兼容、direct,us-isp-split 按目标池独立 1:1 轮询及加权语法。"""
+        exporter.reset_chatgpt2api_group_rr()
+        self.assertEqual(exporter._parse_chatgpt2api_target_groups(""), [""])
+        self.assertEqual(exporter._parse_chatgpt2api_target_groups("direct"), [""])
+        self.assertEqual(exporter._parse_chatgpt2api_target_groups("us-isp-split"), ["us-isp-split"])
+        self.assertEqual(
+            exporter._parse_chatgpt2api_target_groups("direct,us-isp-split"),
+            ["", "us-isp-split"],
+        )
+
+        # 两个不同号池独立计数，严格 1:1 交替
+        seq_a = [
+            exporter._pick_chatgpt2api_target_group("http://pool-a:3006", "direct,us-isp-split")
+            for _ in range(4)
+        ]
+        seq_b = [
+            exporter._pick_chatgpt2api_target_group("http://pool-b:3006", "direct,us-isp-split")
+            for _ in range(4)
+        ]
+        self.assertEqual(seq_a, ["", "us-isp-split", "", "us-isp-split"])
+        self.assertEqual(seq_b, ["", "us-isp-split", "", "us-isp-split"])
+
+        # 加权语法 1:2
+        seq_w = [
+            exporter._pick_chatgpt2api_target_group("http://pool-c:3006", "direct,us-isp-split,us-isp-split")
+            for _ in range(6)
+        ]
+        self.assertEqual(
+            seq_w,
+            ["", "us-isp-split", "us-isp-split", "", "us-isp-split", "us-isp-split"],
+        )
+
+    def test_export_to_chatgpt2api_splits_direct_and_proxy_group_with_fallback(self) -> None:
+        """校验实际导入 POST body 按 1:1 交替携带 target_group_id，且分组不存在时自动回退直连。"""
+        exporter.reset_chatgpt2api_group_rr()
+        seen_bodies: list[dict] = []
+
+        class _OkResp:
+            status_code = 200
+            text = '{"added":1,"skipped":0,"synced":1}'
+
+            def json(self):
+                return {"added": 1, "skipped": 0, "synced": 1}
+
+        def fake_post(_url, *, json=None, **_kwargs):
+            seen_bodies.append(dict(json or {}))
+            return _OkResp()
+
+        fake_cffi = mock.MagicMock()
+        fake_cffi.post.side_effect = fake_post
+        cfg = {
+            "chatgpt2api_url": "http://127.0.0.1:3006",
+            "chatgpt2api_admin_key": "dummy-key",
+            "chatgpt2api_target_group_id": "direct,us-isp-split",
+            "chatgpt2api_sync_after_import": True,
+        }
+        cred = {
+            "email": "u@example.com",
+            "access_token": "tok_" + "a" * 120,
+            "session_token": "sess_" + "b" * 40,
+        }
+        with mock.patch.object(exporter, "_import_cffi", return_value=fake_cffi):
+            r1 = exporter.export_to_chatgpt2api(cred, cfg)
+            r2 = exporter.export_to_chatgpt2api(cred, cfg)
+            r3 = exporter.export_to_chatgpt2api(cred, cfg)
+            r4 = exporter.export_to_chatgpt2api(cred, cfg)
+
+        self.assertEqual([r["target_group_id"] for r in (r1, r2, r3, r4)], ["", "us-isp-split", "", "us-isp-split"])
+        self.assertNotIn("target_group_id", seen_bodies[0])
+        self.assertEqual(seen_bodies[1].get("target_group_id"), "us-isp-split")
+        self.assertNotIn("target_group_id", seen_bodies[2])
+        self.assertEqual(seen_bodies[3].get("target_group_id"), "us-isp-split")
+
+        # 场景 2：目标分组不存在（HTTP 400 account group not found）时，必须自动去掉 target_group_id 回退直连并成功
+        fb_bodies: list[dict] = []
+
+        class _MissingGroupResp:
+            status_code = 400
+            text = '{"detail":{"error":"account group not found"}}'
+
+            def json(self):
+                return {"detail": {"error": "account group not found"}}
+
+        def fake_post_fb(_url, *, json=None, **_kwargs):
+            fb_bodies.append(dict(json or {}))
+            return _MissingGroupResp() if len(fb_bodies) == 1 else _OkResp()
+
+        fake_cffi_fb = mock.MagicMock()
+        fake_cffi_fb.post.side_effect = fake_post_fb
+        cfg_single = {**cfg, "chatgpt2api_target_group_id": "missing-group"}
+        with mock.patch.object(exporter, "_import_cffi", return_value=fake_cffi_fb):
+            rf = exporter.export_to_chatgpt2api(cred, cfg_single)
+        self.assertTrue(rf["ok"])
+        self.assertEqual(rf["target_group_id"], "")
+        self.assertEqual(fb_bodies[0].get("target_group_id"), "missing-group")
+        self.assertNotIn("target_group_id", fb_bodies[1])
+
 
 if __name__ == "__main__":
     unittest.main()
