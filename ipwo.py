@@ -130,6 +130,16 @@ def resolve_ipwo_proxy(options: Mapping[str, Any]) -> str:
                 logger.info("IPWO 预检通过（第 %d 次 sid）", attempt + 1)
             return proxy
         last_err = probe_err or f"预检未通过 zone={zone}"
+        try:
+            from proxy_balance import is_vendor_fatal_error
+        except ImportError:
+            is_vendor_fatal_error = lambda _s: False  # type: ignore
+        if is_vendor_fatal_error(last_err):
+            logger.warning(
+                "IPWO 网关返回封禁/鉴权错误，立即中止重试: %s",
+                last_err[:160],
+            )
+            raise IpwoError(f"IPWO 网关鉴权/封禁拒绝（{last_err}）")
         logger.warning("IPWO 预检失败，换 sid (%d/%d): %s", attempt + 1, max_probe, last_err[:160])
     raise IpwoError(
         f"IPWO 连续 {max_probe} 次预检失败（{last_err}），请检查账密、余额或 zone"
