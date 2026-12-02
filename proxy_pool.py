@@ -111,10 +111,26 @@ def resolve_for_run(
         options, worker_id=worker_id, run_slot=run_slot, limit=max_attempts
     )
     if not candidates:
+        vc = balancer.vendor_circuit_snapshot()
+        open_vendors = [
+            f"{p}({int(info.get('remaining_s') or 0)}s: {str(info.get('last_error') or '')[:60]})"
+            for p, info in vc.items()
+            if info.get("open") or info.get("half_open")
+        ]
+        if open_vendors:
+            raise DynamicProxyError(
+                f"所有已启用代理商均处于熔断冷却中: {', '.join(open_vendors)}"
+            )
         raise DynamicProxyError("无可用代理格（检查 zooproxy/ipwo 是否启用）")
 
     last_err = ""
+    tried = 0
     for cell in candidates:
+        # 若该厂商在循环途中已被自己或并发 worker 熔断，立即跳过剩余同厂商格，零浪费切到备选商
+        vc_now = balancer.vendor_circuit_snapshot().get(cell[0])
+        if vc_now and vc_now.get("open"):
+            continue
+        tried += 1
         balancer.acquire_run(cell)
         try:
             url, label = _resolve_cell(options, cell)
@@ -142,7 +158,7 @@ def resolve_for_run(
             raise
 
     raise DynamicProxyError(
-        f"连续 {len(candidates)} 个代理格均失败，最后: {last_err[:200]}"
+        f"连续 {tried or len(candidates)} 个代理格均失败，最后: {last_err[:200]}"
     )
 
 

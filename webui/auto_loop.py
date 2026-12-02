@@ -55,6 +55,9 @@ class AutoLoopState:
 # 也属于 curl (97) 瞬时节点抖动，不是鉴权/欠费，列进来会导致整套 auto_loop 永久暂停不再自动恢复。
 _FATAL_PROXY_ENV_HINTS = (
     "user was rejected by the socks5",
+    "forbidden ip",
+    "too many failed tests",
+    "所有已启用代理商均处于熔断冷却中",
     "proxy authentication required",
     "response 407",
     "response 402",

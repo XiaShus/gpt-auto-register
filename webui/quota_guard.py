@@ -196,7 +196,7 @@ def save_config(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _default_auto_options(cfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-    """统一复用实测最优预设：ChatGPT 驱动 + 纯 ZooProxy 9 国黄金格 + 边注边推。"""
+    """统一复用实测最优预设：ChatGPT 驱动 + ZooProxy 主用/IPWO 热备容灾 + 边注边推。"""
     concurrency = 40
     if cfg and cfg.get("concurrency"):
         concurrency = max(1, min(100, int(cfg["concurrency"])))
@@ -214,9 +214,11 @@ def _default_auto_options(cfg: Optional[dict[str, Any]] = None) -> dict[str, Any
         "chatgpt2api_sync_after_import": True,
         "auto_resume_on_network": True,
         "zooproxy_enabled": True,
-        "ipwo_enabled": False,
+        "ipwo_enabled": True,
+        "proxy_dual_mode": "failover",
         "proxy_multi_country": True,
         "proxy_countries_zoo": "DE,NL,BR,SE,FR,JP,ES,US,SG",
+        "proxy_countries_ipwo": "DE,FR,BR,CA,SE,NA,PL,AU,US",
         "proxy_max_in_flight_per_cell": 10,
         "stop_on_empty_pool": True,
     })
@@ -789,6 +791,31 @@ class QuotaGuardController:
                         f"{name} 近期业务失败偏高（近5分钟+{f_delta}，本小时成功率 {curr_sr:.1f}% / 失败 {curr_fail}），已触发优先补号"
                     ),
                 })
+
+        # 代理厂商级熔断告警（如 ZooProxy 被封 IP / 欠费拒接，自动切至 IPWO 兜底）
+        try:
+            from proxy_balance import get_balancer
+            vc = get_balancer().vendor_circuit_snapshot()
+            open_list = [(p, info) for p, info in vc.items() if info.get("open")]
+            all_tripped = len(open_list) >= 2
+            for prov, info in open_list:
+                rem_s = int(info.get("remaining_s") or 0)
+                err_txt = str(info.get("last_error") or "")[:120]
+                fallback_hint = (
+                    "所有代理商均已熔断，请检查代理余额/IP 白名单"
+                    if all_tripped
+                    else "已自动停打该网关并切换备选代理商（IPWO）继续补号，冷却后自动单探针探测恢复"
+                )
+                alerts.append({
+                    "code": "proxy_vendor_circuit_open",
+                    "level": "critical" if all_tripped else "warning",
+                    "provider": prov,
+                    "remaining_s": rem_s,
+                    "trip_count": int(info.get("trip_count") or 0),
+                    "message": f"代理商 {prov} 已熔断（剩余 {rem_s}s，原因：{err_txt}）；{fallback_hint}",
+                })
+        except Exception:
+            pass
 
         return alerts
 

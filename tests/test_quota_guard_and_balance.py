@@ -121,8 +121,10 @@ class QuotaGuardAndBalanceTests(unittest.TestCase):
         self.assertFalse(opts["defer_panel_export"])
         self.assertTrue(opts["chatgpt2api_sync_after_import"])
         self.assertTrue(opts["zooproxy_enabled"])
-        self.assertFalse(opts["ipwo_enabled"])
+        self.assertTrue(opts["ipwo_enabled"])
+        self.assertEqual(opts["proxy_dual_mode"], "failover")
         self.assertEqual(opts["proxy_countries_zoo"], "DE,NL,BR,SE,FR,JP,ES,US,SG")
+        self.assertEqual(opts["proxy_countries_ipwo"], "DE,FR,BR,CA,SE,NA,PL,AU,US")
         self.assertEqual(opts["proxy_max_in_flight_per_cell"], 10)
         self.assertEqual(opts["concurrency"], 42)
         self.assertEqual(opts["cool_down_seconds"], 1.5)
@@ -858,6 +860,81 @@ class QuotaGuardAndBalanceTests(unittest.TestCase):
         self.assertEqual(rf["target_group_id"], "")
         self.assertEqual(fb_bodies[0].get("target_group_id"), "missing-group")
         self.assertNotIn("target_group_id", fb_bodies[1])
+
+    def test_proxy_vendor_circuit_breaker_failover_and_half_open_recovery(self) -> None:
+        """ZooProxy 返回 SOCKS5 97/403 封 IP 时必须 2 次内整商熔断并 100% 切 IPWO，到期仅放单探针。"""
+        import proxy_balance as pbal
+        import proxy_pool as ppool
+
+        bal = pbal.get_balancer()
+        bal.reset_session(clear_vendor_circuit=True)
+        opts = {
+            "zooproxy_enabled": True,
+            "ipwo_enabled": True,
+            "proxy_dual_mode": "failover",
+            "proxy_multi_country": True,
+            "proxy_countries_zoo": "DE,NL,BR",
+            "proxy_countries_ipwo": "DE,FR,BR",
+            "proxy_max_in_flight_per_cell": 10,
+            "concurrency": 45,
+        }
+        try:
+            # 1. 平时 ZooProxy 健康时，failover 模式首位必选 zooproxy（不浪费 IPWO 流量）
+            cands0 = bal.rank_candidates(opts, worker_id=0, run_slot=0, limit=6)
+            self.assertEqual(cands0[0][0], "zooproxy")
+            self.assertTrue(any(c[0] == "ipwo" for c in cands0))
+
+            # 2. 模拟 ZooProxy 返回 curl(97) Received invalid version（即 HTTP 403 forbidden ip）
+            err_ban = "ProxyError: Failed to perform, curl: (97) Received invalid version in initial SOCKS5 response."
+            self.assertTrue(pbal.is_vendor_fatal_error(err_ban))
+            # 下游 Cloudflare 403 无 oai-did 不能误判为厂商封禁
+            self.assertFalse(pbal.is_vendor_fatal_error("HTTP 403 无 oai-did"))
+
+            bal.record_outcome(("zooproxy", "DE"), ok=False, err=err_ban)
+            bal.record_outcome(("zooproxy", "NL"), ok=False, err=err_ban)
+            vc = bal.vendor_circuit_snapshot()
+            self.assertTrue(vc["zooproxy"]["open"])
+            self.assertGreater(vc["zooproxy"]["remaining_s"], 800.0)
+
+            # 3. reset_session 默认不清空厂商熔断，且后续候选格 100% 全切 IPWO，零请求再打 ZooProxy
+            bal.reset_session()
+            for wid in range(10):
+                cands = bal.rank_candidates(opts, worker_id=wid, run_slot=wid, limit=6)
+                self.assertTrue(cands)
+                self.assertTrue(all(c[0] == "ipwo" for c in cands), f"应全切 ipwo: {cands}")
+
+            # 4. 若在 resolve_for_run 单次调用途中熔断，立即跳过剩余 zooproxy 格并成功落到 ipwo
+            bal.reset_session(clear_vendor_circuit=True)
+            calls: list[tuple[str, str]] = []
+
+            def fake_resolve(_opts, cell):
+                calls.append(cell)
+                if cell[0] == "zooproxy":
+                    raise ppool.DynamicProxyError(err_ban)
+                return "http://ipwo-ok", f"{cell[0]}/{cell[1]}"
+
+            with mock.patch.object(ppool, "_resolve_cell", side_effect=fake_resolve):
+                url, label, cell = ppool.resolve_for_run(opts, worker_id=1, run_slot=1)
+            self.assertEqual(url, "http://ipwo-ok")
+            self.assertEqual(cell[0], "ipwo")
+            # 最多试 2 次 zooproxy 即熔断，立刻跳去 ipwo，不把 3 个 zoo 格都打一遍
+            zoo_calls = [c for c in calls if c[0] == "zooproxy"]
+            self.assertEqual(len(zoo_calls), 2)
+
+            # 5. 到期半开阶段：只放行 1 个 worker 探针，其余并发 worker 仍全走 IPWO
+            bal._vendor_open_until["zooproxy"] = time.time() - 1.0
+            c_probe = bal.rank_candidates(opts, worker_id=1, run_slot=1, limit=4)
+            c_other = bal.rank_candidates(opts, worker_id=2, run_slot=2, limit=4)
+            self.assertEqual(c_probe[0][0], "zooproxy")
+            self.assertTrue(all(c[0] == "ipwo" for c in c_other))
+
+            # 半开探针成功 → 立即恢复 ZooProxy
+            bal.record_outcome(c_probe[0], ok=True)
+            self.assertNotIn("zooproxy", bal.vendor_circuit_snapshot())
+            c_back = bal.rank_candidates(opts, worker_id=3, run_slot=3, limit=4)
+            self.assertEqual(c_back[0][0], "zooproxy")
+        finally:
+            bal.reset_session(clear_vendor_circuit=True)
 
 
 if __name__ == "__main__":

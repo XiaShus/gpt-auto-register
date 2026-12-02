@@ -206,6 +206,7 @@ def probe_https_proxy_detail(proxy_url: str, timeout: float = 28.0) -> tuple[boo
         return False, "proxy_url 为空"
     if p.startswith("socks5://"):
         p = "socks5h://" + p[len("socks5://") :]
+    s = None
     try:
         imp, headers = _probe_navigation_headers_chrome()
         s = CffiSession(impersonate=imp)
@@ -222,6 +223,12 @@ def probe_https_proxy_detail(proxy_url: str, timeout: float = 28.0) -> tuple[boo
         err = _scrub_probe_err(f"{type(e).__name__}: {e}")
         logger.warning("代理预检失败: %s", err)
         return False, err
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
 
 
 def probe_https_proxy(proxy_url: str, timeout: float = 28.0) -> bool:
@@ -263,6 +270,18 @@ def resolve_zooproxy_proxy(
                     logger.info("ZooProxy 预检通过（第 %d 次 sid）", attempt + 1)
                 return proxy
             last_err = probe_err or f"预检未通过 @{host.split(':')[0]}"
+            try:
+                from proxy_balance import is_vendor_fatal_error
+            except ImportError:
+                is_vendor_fatal_error = lambda _s: False  # type: ignore
+            if is_vendor_fatal_error(last_err):
+                logger.warning(
+                    "ZooProxy 网关返回封禁/鉴权错误，立即中止重试（避免触发 IP 封禁）: %s",
+                    last_err[:160],
+                )
+                raise ZooProxyError(
+                    f"ZooProxy 网关鉴权/封禁拒绝（{last_err}）"
+                )
             logger.warning(
                 "ZooProxy 网关预检失败，换 sid (%d/%d): %s",
                 attempt + 1,

@@ -9,11 +9,13 @@ ROOT = Path(__file__).resolve().parent
 SECRETS_PATH = ROOT / ".bench-secrets.env"
 
 # 与 2026-11-30 18 格 × 25 样本 + 2,012 生产样本矩阵一致：
-# ZooProxy 整体 71.4%（干净 82.1%，CURL 断连仅 0.3%），显著优于 IPWO（43.0%，CURL 断连 20%）。
-# 默认纯走 ZooProxy 9 个 T0/T1 黄金地区格；IPWO 保留凭据按需手动开启。
+# ZooProxy 整体 71.4%（干净 82.1%），主走 ZooProxy 9 个 T0/T1 黄金格；
+# 2026-12-02 升级为主备容灾模式（proxy_dual_mode="failover"）：
+# 平时 100% 优先走 ZooProxy，一旦 ZooProxy 出现欠费/封 IP/SOCKS5 拒接，厂商熔断器立即停打
+# ZooProxy 15~30 分钟并无缝 100% 切到 IPWO 9 国继续补号，避免单代理商故障导致整机停摆。
 OPTIMAL_PROXY: dict[str, Any] = {
     "zooproxy_enabled": True,
-    "ipwo_enabled": False,
+    "ipwo_enabled": True,
     "zooproxy_mode": "gateway",
     "zooproxy_gateway_host": "us-eu.zooproxy.com:5000",
     "zooproxy_gateway_session_minutes": 10,
@@ -25,8 +27,8 @@ OPTIMAL_PROXY: dict[str, Any] = {
     "ipwo_zone": "DE",
     "proxy_multi_country": True,
     "proxy_countries_zoo": "DE,NL,BR,SE,FR,JP,ES,US,SG",
-    "proxy_countries_ipwo": "DE,CA,US",
-    "proxy_dual_mode": "split_workers",
+    "proxy_countries_ipwo": "DE,FR,BR,CA,SE,NA,PL,AU,US",
+    "proxy_dual_mode": "failover",
     "proxy_balance_fallback_attempts": 6,
     # 9 个 ZooProxy 黄金格 × 10 = 90 槽，稳稳支撑 45 并发且单格不拥挤。
     "proxy_max_in_flight_per_cell": 10,
@@ -124,6 +126,7 @@ _AUTO_CLIENT_KEEP = (
     "ipwo_zone",
     "ipwo_enabled",
     "zooproxy_enabled",
+    "proxy_dual_mode",
     "otp_circuit_break_threshold",
     "mail_otp_per_domain",
 )
