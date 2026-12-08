@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from . import db, export_formats, registrar  # noqa: E402
+from . import db, export_formats, registrar, veilimage_cdk  # noqa: E402
 from .auto_loop import CONTROLLER as AUTO_LOOP  # noqa: E402
 from .quota_guard import CONTROLLER as QUOTA_GUARD  # noqa: E402
 from proxy_secrets import (  # noqa: E402
@@ -1530,6 +1530,111 @@ def api_pool_balance_rebalance(refresh_traffic: bool = True):
     if not result.get("ok"):
         raise HTTPException(400, result.get("reason") or "拉平失败")
     return {"ok": True, **result}
+
+
+# ──────────────────────── VeilImage CDK 自动提号 ────────────────────────
+
+
+class VeilImageConfigReq(BaseModel):
+    enabled: Optional[bool] = None
+    mode: Optional[str] = None
+    low_watermark: Optional[int] = Field(default=None, ge=0, le=50000)
+    claim_quantity: Optional[int] = Field(default=None, ge=1, le=1000)
+    identity_key: Optional[str] = None
+    switch_mail_source: Optional[bool] = None
+    clear_auth_pause: Optional[bool] = None
+
+
+class VeilImageAddCdksReq(BaseModel):
+    keys: str = Field(..., description="每行一张 CDK 卡密")
+    note: Optional[str] = ""
+
+
+class VeilImageClaimReq(BaseModel):
+    quantity: Optional[int] = Field(default=None, ge=1, le=1000)
+    mode: Optional[str] = None
+
+
+@app.get("/api/veilimage/status")
+def api_veilimage_status():
+    return {"ok": True, **veilimage_cdk.CONTROLLER.status()}
+
+
+@app.post("/api/veilimage/config")
+def api_veilimage_config(req: VeilImageConfigReq):
+    payload = req.model_dump(exclude_none=True)
+    try:
+        db.save_veilimage_config(payload)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    try:
+        QUOTA_GUARD.notify_config_changed()
+    except Exception:
+        pass
+    return {"ok": True, **veilimage_cdk.CONTROLLER.status()}
+
+
+@app.post("/api/veilimage/cdks")
+def api_veilimage_add_cdks(req: VeilImageAddCdksReq):
+    try:
+        res = db.add_veilimage_cdks(req.keys, note=req.note or "")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    try:
+        QUOTA_GUARD.notify_config_changed()
+    except Exception:
+        pass
+    return {"ok": True, **res, **veilimage_cdk.CONTROLLER.status()}
+
+
+@app.post("/api/veilimage/cdks/{cdk_id}/enable")
+def api_veilimage_enable_cdk(cdk_id: int):
+    if not db.update_veilimage_cdk(cdk_id, status="active"):
+        raise HTTPException(404, f"未找到 CDK: {cdk_id}")
+    return {"ok": True, **veilimage_cdk.CONTROLLER.status()}
+
+
+@app.post("/api/veilimage/cdks/{cdk_id}/pause")
+def api_veilimage_pause_cdk(cdk_id: int):
+    if not db.update_veilimage_cdk(cdk_id, status="paused"):
+        raise HTTPException(404, f"未找到 CDK: {cdk_id}")
+    return {"ok": True, **veilimage_cdk.CONTROLLER.status()}
+
+
+@app.post("/api/veilimage/cdks/{cdk_id}/reset")
+def api_veilimage_reset_cdk(cdk_id: int):
+    if not db.update_veilimage_cdk(cdk_id, reset=True):
+        raise HTTPException(404, f"未找到 CDK: {cdk_id}")
+    return {"ok": True, **veilimage_cdk.CONTROLLER.status()}
+
+
+@app.delete("/api/veilimage/cdks/{cdk_id}")
+def api_veilimage_delete_cdk(cdk_id: int):
+    if not db.delete_veilimage_cdk(cdk_id):
+        raise HTTPException(404, f"未找到 CDK: {cdk_id}")
+    return {"ok": True, **veilimage_cdk.CONTROLLER.status()}
+
+
+@app.post("/api/veilimage/claim")
+def api_veilimage_claim(req: VeilImageClaimReq):
+    res = veilimage_cdk.CONTROLLER.claim_now(
+        quantity=req.quantity,
+        mode=req.mode,
+        trigger="manual",
+        blocking=False,
+    )
+    snap = veilimage_cdk.CONTROLLER.status()
+    if res.get("in_flight"):
+        return JSONResponse(
+            status_code=409,
+            content={"ok": False, "detail": res.get("error") or "提取进行中", "result": res, **snap},
+        )
+    if not res.get("ok"):
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "detail": res.get("error") or "提取失败", "result": res, **snap},
+        )
+    return {"ok": True, "result": res, **snap}
 
 
 @app.get("/api/auto/stream")

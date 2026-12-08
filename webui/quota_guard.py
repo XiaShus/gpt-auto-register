@@ -18,7 +18,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Optional
 
-from . import db, exporter, pool_balance
+from . import db, exporter, pool_balance, veilimage_cdk
 from .auto_loop import CONTROLLER as AUTO_LOOP, AutoLoopState
 from proxy_secrets import apply_for_auto_loop
 
@@ -827,7 +827,7 @@ class QuotaGuardController:
         with self._lock:
             degraded = self._build_degraded_list_locked()
             last_tick_age = round(max(0.0, now - self._last_tick_at), 2) if self._last_tick_at > 0 else None
-            pool_avail = (auto.get("pool_stats") or {}).get("available")
+            pool_avail = db.count_active_mail_available()
             summary = cached_summary or (self._last_snapshot.get("summary") or {})
             alerts = self._build_alerts(cfg, pool_avail, degraded, summary)
             return {
@@ -1014,6 +1014,14 @@ class QuotaGuardController:
             "trigger_reasons": [],
         }
 
+        # 巡检顺带触发 VeilImage 低水位检查（仅在启用且当前邮箱来源为 icloud_relay 时生效）
+        if not manual and veilimage_cdk.CONTROLLER.is_enabled():
+            if (db.get_setting("mail_source", "outlook") or "outlook").strip().lower() == "icloud_relay":
+                try:
+                    veilimage_cdk.CONTROLLER.maybe_auto_claim(reason="quota_guard_tick")
+                except Exception as exc:
+                    logger.warning("quota_guard 触发 VeilImage 低水位检查失败: %s", exc)
+
         if not cfg["enabled"] and not manual:
             result["reason"] = "disabled"
             with self._lock:
@@ -1105,9 +1113,19 @@ class QuotaGuardController:
                 self._last_action = result["reason"]
             return result
 
-        pool = db.stats()
-        available = int(pool.get("available") or 0)
+        available = db.count_active_mail_available()
         usable = max(0, available - cfg["min_mail_reserve"])
+        if usable < cfg["min_trigger_batch"] and veilimage_cdk.CONTROLLER.is_enabled():
+            if (db.get_setting("mail_source", "outlook") or "outlook").strip().lower() == "icloud_relay":
+                try:
+                    veilimage_cdk.CONTROLLER.maybe_auto_claim(
+                        reason="quota_guard_refill",
+                        min_needed=cfg["min_mail_reserve"] + cfg["min_trigger_batch"],
+                    )
+                    available = db.count_active_mail_available()
+                    usable = max(0, available - cfg["min_mail_reserve"])
+                except Exception as exc:
+                    logger.warning("quota_guard 补号前触发 VeilImage 补邮箱失败: %s", exc)
         if usable < cfg["min_trigger_batch"]:
             result["reason"] = "insufficient_mail"
             result["mail_available"] = available
@@ -1237,7 +1255,11 @@ class QuotaGuardController:
                 reg_ok = int(st.get("registered_ok") or 0)
                 reg_fail = int(st.get("registered_fail") or 0)
                 workers = st.get("workers") or []
-                avail = int((st.get("pool_stats") or {}).get("available") or 0)
+                avail = int(
+                    st.get("active_mail_available")
+                    if st.get("active_mail_available") is not None
+                    else ((st.get("pool_stats") or {}).get("available") or 0)
+                )
 
                 if reg_ok > last_reg_ok:
                     last_reg_ok = reg_ok
@@ -1281,7 +1303,17 @@ class QuotaGuardController:
                     paused_since = 0.0
 
                 if avail <= min_reserve and len(workers) == 0:
-                    if empty_mail_since <= 0:
+                    if veilimage_cdk.CONTROLLER.is_enabled() and (db.get_setting("mail_source", "outlook") or "outlook").strip().lower() == "icloud_relay":
+                        try:
+                            rep = veilimage_cdk.CONTROLLER.maybe_auto_claim(
+                                reason="quota_guard_batch_refill",
+                                min_needed=min_reserve + int(cfg.get("min_trigger_batch") or 1),
+                            )
+                            if rep.get("ok") and (rep.get("inserted", 0) > 0 or rep.get("updated", 0) > 0):
+                                empty_mail_since = 0.0
+                        except Exception:
+                            pass
+                    if empty_mail_since <= 0 and avail <= min_reserve:
                         empty_mail_since = now
                     elif (now - empty_mail_since) >= 20:
                         stall_reason = f"mail_reserve_reached(available={avail},reserve={min_reserve})"
