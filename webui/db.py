@@ -18,7 +18,9 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import os
 import random
 import sqlite3
 import sys
@@ -118,6 +120,26 @@ def init_db():
             created_at      REAL,
             updated_at      REAL
         );
+
+        -- VeilImage CDK 自动提号队列（卡密明文仅存服务端，前端仅返回 key_masked）
+        CREATE TABLE IF NOT EXISTS veilimage_cdks (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            cdk_key           TEXT NOT NULL,
+            key_hash          TEXT NOT NULL UNIQUE,
+            key_masked        TEXT NOT NULL,
+            note              TEXT NOT NULL DEFAULT '',
+            status            TEXT NOT NULL DEFAULT 'active',
+            remaining_balance INTEGER,
+            last_allocated    INTEGER NOT NULL DEFAULT 0,
+            total_claimed     INTEGER NOT NULL DEFAULT 0,
+            last_claimed_at   REAL,
+            last_error        TEXT NOT NULL DEFAULT '',
+            sort_order        INTEGER NOT NULL DEFAULT 0,
+            created_at        REAL,
+            updated_at        REAL
+        );
+        CREATE INDEX IF NOT EXISTS idx_veilimage_cdks_status
+            ON veilimage_cdks(status, sort_order, id);
     """)
     con.commit()
     # 老 DB migrate：error_category 在后期才加，对已建表补列
@@ -184,6 +206,58 @@ def parse_lines(text: str, kind: str = "") -> list[dict]:
     return parse_import_text(text or "", kind)
 
 
+def import_parsed_accounts(rows: list[dict], default_kind: str = "outlook") -> dict:
+    """将已校验解析的账号列表原子写入 outlook_accounts 并按 email 去重。"""
+    now = time.time()
+    inserted = updated = skipped = 0
+    if not rows:
+        return {"parsed": 0, "inserted": 0, "updated": 0, "skipped": 0}
+    with _lock:
+        con = _conn()
+        try:
+            for r in rows:
+                row_kind = (r.get("kind") or default_kind or "outlook").strip().lower()
+                email = (r.get("email") or "").strip().lower()
+                if not email:
+                    continue
+                password = r.get("password", "") or ""
+                client_id = r.get("client_id", "") or ""
+                refresh = r.get("refresh_token", "") or ""
+                relay = r.get("relay_url", "") or ""
+
+                cur = con.execute(
+                    "SELECT refresh_token, relay_url, kind FROM outlook_accounts WHERE email=?",
+                    (email,),
+                )
+                existing = cur.fetchone()
+                if existing is None:
+                    con.execute(
+                        "INSERT INTO outlook_accounts(email, password, client_id, refresh_token, "
+                        "relay_url, kind, status, imported_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, 'available', ?)",
+                        (email, password, client_id, refresh, relay, row_kind, now),
+                    )
+                    inserted += 1
+                elif (
+                    (existing["refresh_token"] or "") != refresh
+                    or (existing["relay_url"] or "") != relay
+                    or (existing["kind"] or "") != row_kind
+                ):
+                    con.execute(
+                        "UPDATE outlook_accounts SET refresh_token=?, password=?, client_id=?, "
+                        "relay_url=?, kind=?, status='available', imported_at=?, fail_reason=NULL "
+                        "WHERE email=?",
+                        (refresh, password, client_id, relay, row_kind, now, email),
+                    )
+                    updated += 1
+                else:
+                    skipped += 1
+            con.commit()
+        finally:
+            con.close()
+    return {"parsed": len(rows), "inserted": inserted, "updated": updated, "skipped": skipped}
+
+
 def import_accounts(text: str, kind: str = "") -> dict:
     """批量入库。已存在的 email 仅在凭证变化时更新。
 
@@ -191,48 +265,20 @@ def import_accounts(text: str, kind: str = "") -> dict:
     不会出现"写进去一半"对不上账的情况。
     """
     rows = parse_lines(text, kind)
-    now = time.time()
-    inserted = updated = skipped = 0
-    with _lock:
-        con = _conn()
-        for r in rows:
-            row_kind = r.get("kind") or kind or "outlook"
-            # 凭证并集：不同 provider 用不同子集，没有的留空字符串
-            password = r.get("password", "") or ""
-            client_id = r.get("client_id", "") or ""
-            refresh = r.get("refresh_token", "") or ""
-            relay = r.get("relay_url", "") or ""
+    return import_parsed_accounts(rows, default_kind=kind or "outlook")
 
-            cur = con.execute(
-                "SELECT refresh_token, relay_url, kind FROM outlook_accounts WHERE email=?",
-                (r["email"],),
-            )
-            existing = cur.fetchone()
-            if existing is None:
-                con.execute(
-                    "INSERT INTO outlook_accounts(email, password, client_id, refresh_token, "
-                    "relay_url, kind, status, imported_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, 'available', ?)",
-                    (r["email"], password, client_id, refresh, relay, row_kind, now),
-                )
-                inserted += 1
-            elif (
-                (existing["refresh_token"] or "") != refresh
-                or (existing["relay_url"] or "") != relay
-                or (existing["kind"] or "") != row_kind
-            ):
-                # 凭证或类型变了 → 覆盖并重置为可用
-                con.execute(
-                    "UPDATE outlook_accounts SET refresh_token=?, password=?, client_id=?, "
-                    "relay_url=?, kind=?, status='available', imported_at=?, fail_reason=NULL "
-                    "WHERE email=?",
-                    (refresh, password, client_id, relay, row_kind, now, r["email"]),
-                )
-                updated += 1
-            else:
-                skipped += 1
-        con.commit()
-    return {"parsed": len(rows), "inserted": inserted, "updated": updated, "skipped": skipped}
+
+def count_active_mail_available(mail_source: str = "") -> int:
+    """按当前启用邮箱来源统计真正可领取的 available 数量（防止跨类型号池虚高）。"""
+    src = (mail_source or get_setting("mail_source", "outlook")).strip().lower()
+    try:
+        from mail_providers import get_provider_class
+
+        if not get_provider_class(src).pooled:
+            return 999999
+    except Exception:
+        pass
+    return count_accounts(status="available", kind=src)
 
 
 def count_accounts(status: str = "", kind: str = "") -> int:
@@ -1625,6 +1671,325 @@ def migrate_legacy_export_targets() -> int:
             continue
     set_setting(_MIGRATION_KEY, "1")
     return created
+
+
+# ──────────────────────── VeilImage CDK 自动提号配置与卡密队列 ────────────────────────
+
+VEILIMAGE_CDK_STATUSES = ("active", "exhausted", "paused", "error")
+VEILIMAGE_MODES = ("both", "original_only")
+VEILIMAGE_DEFAULT_LOW_WATERMARK = 100
+VEILIMAGE_DEFAULT_CLAIM_QUANTITY = 200
+
+
+def mask_cdk_key(raw: str) -> str:
+    """脱敏展示 CDK 卡密，仅保留前后缀。"""
+    s = (raw or "").strip()
+    if len(s) >= 10:
+        return f"{s[:4]}****{s[-4:]}"
+    if len(s) >= 6:
+        return f"{s[:2]}****{s[-2:]}"
+    return "****"
+
+
+def _cdk_key_hash(raw: str) -> str:
+    return hashlib.sha256((raw or "").strip().encode("utf-8")).hexdigest()
+
+
+def get_veilimage_identity_key() -> tuple[str, str]:
+    """内部使用：获取 X-API-Identity 明文及来源（db / env / none）。严禁对外返回明文。"""
+    db_val = (get_setting("veilimage_identity_key", "") or "").strip()
+    if db_val:
+        return db_val, "db"
+    env_val = (os.environ.get("VEILIMAGE_API_IDENTITY", "") or "").strip()
+    if env_val:
+        return env_val, "env"
+    return "", "none"
+
+
+def get_veilimage_config() -> dict:
+    """返回 VeilImage CDK 配置与非敏感运行状态（绝不返回任何密钥明文）。"""
+    _, id_source = get_veilimage_identity_key()
+    mode = (get_setting("veilimage_mode", "both") or "both").strip().lower()
+    if mode not in VEILIMAGE_MODES:
+        mode = "both"
+    try:
+        low_wm = max(0, int(get_setting("veilimage_low_watermark", str(VEILIMAGE_DEFAULT_LOW_WATERMARK)) or VEILIMAGE_DEFAULT_LOW_WATERMARK))
+    except (TypeError, ValueError):
+        low_wm = VEILIMAGE_DEFAULT_LOW_WATERMARK
+    try:
+        qty = max(1, min(1000, int(get_setting("veilimage_claim_quantity", str(VEILIMAGE_DEFAULT_CLAIM_QUANTITY)) or VEILIMAGE_DEFAULT_CLAIM_QUANTITY)))
+    except (TypeError, ValueError):
+        qty = VEILIMAGE_DEFAULT_CLAIM_QUANTITY
+    try:
+        cooldown_until = float(get_setting("veilimage_cooldown_until", "0") or 0)
+    except (TypeError, ValueError):
+        cooldown_until = 0.0
+    try:
+        last_claim_at = float(get_setting("veilimage_last_claim_at", "0") or 0)
+    except (TypeError, ValueError):
+        last_claim_at = 0.0
+    summary_raw = get_setting("veilimage_last_claim_summary", "")
+    last_summary = None
+    if summary_raw:
+        try:
+            last_summary = json.loads(summary_raw)
+        except Exception:
+            last_summary = None
+    return {
+        "enabled": get_setting("veilimage_enabled", "0") in ("1", "true"),
+        "mode": mode,
+        "low_watermark": low_wm,
+        "claim_quantity": qty,
+        "has_identity": id_source != "none",
+        "identity_source": id_source,
+        "mail_source": get_setting("mail_source", "outlook"),
+        "auth_paused": get_setting("veilimage_auth_paused", "0") in ("1", "true"),
+        "cooldown_until": cooldown_until,
+        "last_error": get_setting("veilimage_last_error", ""),
+        "last_claim_at": last_claim_at,
+        "last_claim_summary": last_summary,
+    }
+
+
+def save_veilimage_config(data: dict) -> dict:
+    """保存 VeilImage CDK 配置。identity_key 传 '***' 不改，传 '' 清空 DB 覆盖，非空更新。"""
+    if "enabled" in data and data["enabled"] is not None:
+        v = data["enabled"]
+        flag = v if isinstance(v, bool) else str(v).strip().lower() in ("1", "true", "yes", "on")
+        set_setting("veilimage_enabled", "1" if flag else "0")
+    if "mode" in data and data["mode"] is not None:
+        mode = str(data["mode"]).strip().lower()
+        if mode not in VEILIMAGE_MODES:
+            raise ValueError(f"不支持的提取模式: {mode}")
+        set_setting("veilimage_mode", mode)
+    if "low_watermark" in data and data["low_watermark"] is not None:
+        wm = max(0, min(50000, int(data["low_watermark"])))
+        set_setting("veilimage_low_watermark", str(wm))
+    if "claim_quantity" in data and data["claim_quantity"] is not None:
+        qty = max(1, min(1000, int(data["claim_quantity"])))
+        set_setting("veilimage_claim_quantity", str(qty))
+    if "identity_key" in data and data["identity_key"] is not None:
+        raw_id = str(data["identity_key"]).strip()
+        if raw_id != "***":
+            set_setting("veilimage_identity_key", raw_id)
+            set_setting("veilimage_auth_paused", "0")
+            set_setting("veilimage_last_error", "")
+    if data.get("clear_auth_pause"):
+        set_setting("veilimage_auth_paused", "0")
+        set_setting("veilimage_last_error", "")
+    if data.get("switch_mail_source"):
+        from mail_providers import get_provider_class
+
+        get_provider_class("icloud_relay")
+        set_setting("mail_source", "icloud_relay")
+    return get_veilimage_config()
+
+
+def set_veilimage_runtime_state(
+    *,
+    auth_paused: Optional[bool] = None,
+    cooldown_until: Optional[float] = None,
+    last_error: Optional[str] = None,
+    last_claim_at: Optional[float] = None,
+    last_claim_summary: Optional[dict] = None,
+) -> None:
+    if auth_paused is not None:
+        set_setting("veilimage_auth_paused", "1" if auth_paused else "0")
+    if cooldown_until is not None:
+        set_setting("veilimage_cooldown_until", str(float(cooldown_until)))
+    if last_error is not None:
+        set_setting("veilimage_last_error", str(last_error)[:300])
+    if last_claim_at is not None:
+        set_setting("veilimage_last_claim_at", str(float(last_claim_at)))
+    if last_claim_summary is not None:
+        set_setting(
+            "veilimage_last_claim_summary",
+            json.dumps(last_claim_summary, ensure_ascii=False),
+        )
+
+
+def list_veilimage_cdks(*, include_secret: bool = False) -> list[dict]:
+    """列出队列中的 CDK。默认绝不查询也不返回 cdk_key 明文。"""
+    cols = (
+        "id, cdk_key, key_masked, note, status, remaining_balance, "
+        "last_allocated, total_claimed, last_claimed_at, last_error, "
+        "sort_order, created_at, updated_at"
+        if include_secret
+        else
+        "id, key_masked, note, status, remaining_balance, "
+        "last_allocated, total_claimed, last_claimed_at, last_error, "
+        "sort_order, created_at, updated_at"
+    )
+    con = _conn()
+    try:
+        rows = con.execute(
+            f"SELECT {cols} FROM veilimage_cdks ORDER BY sort_order ASC, id ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+def add_veilimage_cdks(keys: str | list[str], note: str = "") -> dict:
+    """批量添加 CDK 卡密（按 sha256 去重），返回新增/跳过计数。"""
+    if isinstance(keys, str):
+        raw_lines = keys.splitlines()
+    else:
+        raw_lines = [str(k or "") for k in (keys or [])]
+
+    cleaned: list[str] = []
+    seen_batch: set[str] = set()
+    added = skipped = 0
+    for line in raw_lines:
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if any(ch.isspace() for ch in s):
+            raise ValueError("CDK 卡密不能包含空白字符，请每行粘贴一张")
+        h = _cdk_key_hash(s)
+        if h in seen_batch:
+            skipped += 1
+            continue
+        seen_batch.add(h)
+        cleaned.append(s)
+
+    if not cleaned:
+        raise ValueError("未检测到有效 CDK 卡密")
+
+    now = time.time()
+    clean_note = (note or "").strip()[:120]
+    with _lock:
+        con = _conn()
+        try:
+            row_max = con.execute("SELECT COALESCE(MAX(sort_order), 0) FROM veilimage_cdks").fetchone()
+            next_order = int(row_max[0] or 0) + 1
+            for raw_key in cleaned:
+                h = _cdk_key_hash(raw_key)
+                exists = con.execute(
+                    "SELECT id FROM veilimage_cdks WHERE key_hash=?", (h,)
+                ).fetchone()
+                if exists is not None:
+                    skipped += 1
+                    continue
+                con.execute(
+                    "INSERT INTO veilimage_cdks"
+                    "(cdk_key, key_hash, key_masked, note, status, remaining_balance, "
+                    "last_allocated, total_claimed, last_claimed_at, last_error, "
+                    "sort_order, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, 'active', NULL, 0, 0, NULL, '', ?, ?, ?)",
+                    (raw_key, h, mask_cdk_key(raw_key), clean_note, next_order, now, now),
+                )
+                next_order += 1
+                added += 1
+            con.commit()
+            total = con.execute("SELECT COUNT(*) FROM veilimage_cdks").fetchone()[0]
+        finally:
+            con.close()
+    if added > 0:
+        set_setting("veilimage_auth_paused", "0")
+    return {"added": added, "skipped": skipped, "total": int(total)}
+
+
+def count_active_veilimage_cdks() -> int:
+    con = _conn()
+    try:
+        return int(
+            con.execute(
+                "SELECT COUNT(*) FROM veilimage_cdks WHERE status='active'"
+            ).fetchone()[0]
+        )
+    finally:
+        con.close()
+
+
+def get_next_active_veilimage_cdk(*, exclude_ids: Optional[set[int]] = None) -> Optional[dict]:
+    """内部使用：按队列顺序取下一张 active CDK（含密钥明文用于发起请求）。"""
+    ex = {int(i) for i in (exclude_ids or ())}
+    con = _conn()
+    try:
+        rows = con.execute(
+            "SELECT id, cdk_key, key_masked, note, status, remaining_balance, sort_order "
+            "FROM veilimage_cdks WHERE status='active' ORDER BY sort_order ASC, id ASC"
+        ).fetchall()
+        for r in rows:
+            if int(r["id"]) not in ex:
+                return dict(r)
+        return None
+    finally:
+        con.close()
+
+
+def update_veilimage_cdk(
+    cdk_id: int,
+    *,
+    status: Optional[str] = None,
+    note: Optional[str] = None,
+    reset: bool = False,
+    remaining_balance: Optional[int] = None,
+    last_error: Optional[str] = None,
+    last_allocated: Optional[int] = None,
+    add_claimed: int = 0,
+    last_claimed_at: Optional[float] = None,
+) -> bool:
+    fields: list[str] = []
+    params: list = []
+    if reset:
+        fields.append("status='active'")
+        fields.append("last_error=''")
+    elif status is not None:
+        st = str(status).strip().lower()
+        if st not in VEILIMAGE_CDK_STATUSES:
+            raise ValueError(f"不支持的 CDK 状态: {st}")
+        fields.append("status=?")
+        params.append(st)
+    if note is not None:
+        fields.append("note=?")
+        params.append(str(note).strip()[:120])
+    if remaining_balance is not None:
+        fields.append("remaining_balance=?")
+        params.append(max(0, int(remaining_balance)))
+    if last_error is not None and not reset:
+        fields.append("last_error=?")
+        params.append(str(last_error)[:300])
+    if last_allocated is not None:
+        fields.append("last_allocated=?")
+        params.append(max(0, int(last_allocated)))
+    if add_claimed:
+        fields.append("total_claimed=COALESCE(total_claimed, 0) + ?")
+        params.append(max(0, int(add_claimed)))
+    if last_claimed_at is not None:
+        fields.append("last_claimed_at=?")
+        params.append(float(last_claimed_at))
+    if not fields:
+        return False
+    fields.append("updated_at=?")
+    params.append(time.time())
+    params.append(int(cdk_id))
+    with _lock:
+        con = _conn()
+        try:
+            cur = con.execute(
+                f"UPDATE veilimage_cdks SET {', '.join(fields)} WHERE id=?",
+                params,
+            )
+            con.commit()
+            ok = cur.rowcount > 0
+        finally:
+            con.close()
+    if ok and (reset or status == "active"):
+        set_setting("veilimage_auth_paused", "0")
+    return ok
+
+
+def delete_veilimage_cdk(cdk_id: int) -> bool:
+    with _lock:
+        con = _conn()
+        try:
+            cur = con.execute("DELETE FROM veilimage_cdks WHERE id=?", (int(cdk_id),))
+            con.commit()
+            return cur.rowcount > 0
+        finally:
+            con.close()
 
 
 # 模块加载时自动建表

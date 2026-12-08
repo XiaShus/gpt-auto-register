@@ -245,7 +245,7 @@ def _extract_credentials(url: str) -> dict:
     parts = urllib.parse.urlsplit(url or "")
     out: dict = {}
 
-    # ① fragment / query 里的键值对
+    # ① fragment / query 里的键值对（先识别 key/token 键名，避免 key 值中含 @ 时被误判为 email）
     for blob in (parts.fragment, parts.query):
         q = dict(urllib.parse.parse_qsl(blob or ""))
         for k, v in q.items():
@@ -253,11 +253,11 @@ def _extract_credentials(url: str) -> dict:
             if not v:
                 continue
             lk = k.lower()
-            if "@" in v and not out.get("email"):
+            if lk in ("key", "token", "access_key", "accesskey", "k"):
+                if not out.get("key"):
+                    out["key"] = v
+            elif "@" in v and not out.get("email"):
                 out["email"] = v.lower()
-            elif lk in ("key", "token", "access_key", "accesskey", "k") \
-                    and not out.get("key"):
-                out["key"] = v
 
     # ② 路径段：带 @ 的是邮箱，它前面那段通常就是 key
     segs = [urllib.parse.unquote(s) for s in parts.path.split("/") if s]
@@ -625,12 +625,141 @@ def _parse_fallback(text: str) -> list[dict]:
     }]
 
 
+def _redact_url(url: str) -> str:
+    """脱敏日志里的收件 URL，绝不输出 query/fragment 中的 key/token 明文。"""
+    s = (url or "").strip()
+    if not s:
+        return ""
+    try:
+        p = urllib.parse.urlsplit(s)
+    except Exception:
+        return s.split("?", 1)[0].split("#", 1)[0]
+    if not p.scheme or not p.netloc:
+        return s.split("?", 1)[0].split("#", 1)[0]
+    base = urllib.parse.urlunsplit((p.scheme, p.netloc, p.path, "", ""))
+    if p.query:
+        return f"{base}?***"
+    return base
+
+
+def _parse_structured_code_json(raw: str) -> tuple[bool, list[dict]]:
+    """解析标准 JSON 接码接口响应（如 mail.veilimage.com /api/v1/code 与 /api/v1/messages）。
+
+    返回 (handled, msgs):
+      - handled=True 且 msgs=[] 表示明确是结构化接码 JSON 但当前暂无邮件/验证码，
+        调用方不得再降级到 _parse_fallback。
+      - handled=False 表示不是本格式，交由通用 _scan_json / _scan_html 处理。
+    """
+    txt = (raw or "").strip()
+    if not txt or txt[0] not in "{[":
+        return False, []
+    try:
+        data = json.loads(txt)
+    except (ValueError, TypeError):
+        return False, []
+    if not isinstance(data, dict):
+        return False, []
+
+    def _parse_any_ts(val) -> Optional[float]:
+        if val is None or isinstance(val, bool):
+            return None
+        if isinstance(val, (int, float)):
+            fv = float(val)
+            return fv / 1000.0 if fv > 1e12 else fv
+        if isinstance(val, str):
+            s = val.strip()
+            if not s:
+                return None
+            return _parse_iso8601(s) if ("T" in s or "+" in s or s.endswith(("Z", "z"))) else _parse_date(s)
+        return None
+
+    # 形态 1：/api/v1/messages -> {"success": true, "messages": [{id, from, subject, preview, date}, ...]}
+    if isinstance(data.get("messages"), list):
+        out: list[dict] = []
+        for item in data["messages"]:
+            if not isinstance(item, dict):
+                continue
+            sender = str(item.get("from") or item.get("sender") or "").strip()
+            subject = str(item.get("subject") or "").strip()
+            body = str(
+                item.get("preview")
+                or item.get("body")
+                or item.get("text")
+                or item.get("html")
+                or ""
+            )
+            date_raw = item.get("date") or item.get("time") or item.get("created_at") or item.get("received_at")
+            ts = _parse_any_ts(date_raw)
+            direct_code = str(item.get("code") or "").strip()
+            otp = direct_code if re.fullmatch(r"\d{6}", direct_code) else extract_otp(f"{subject}\r\n\r\n{body}")
+            if not otp:
+                continue
+            uid = str(item.get("id") or item.get("uid") or item.get("message_id") or "")
+            out.append({
+                "sender": sender,
+                "subject": subject,
+                "body": body[:500],
+                "date_str": str(date_raw or ""),
+                "ts": ts,
+                "layout": "messages-api",
+                "otp": otp,
+                "uid": uid,
+            })
+        out.sort(key=lambda x: -(x["ts"] or 0))
+        return True, out
+
+    # 形态 2：/api/v1/code -> {"success": true/false, "email": "...", "code": "784207", "subject": "...", "time": "..."}
+    if "code" in data and any(k in data for k in ("success", "found", "time", "email", "subject")):
+        code_raw = str(data.get("code") or "").strip()
+        otp = code_raw if re.fullmatch(r"\d{6}", code_raw) else extract_otp("\r\n\r\n" + code_raw)
+        if not otp:
+            return True, []
+        sender = str(data.get("from") or data.get("sender") or "").strip()
+        subject = str(data.get("subject") or "").strip()
+        date_raw = data.get("time") or data.get("date") or data.get("created_at") or data.get("ts")
+        ts = _parse_any_ts(date_raw)
+        uid = str(data.get("id") or data.get("uid") or f"code:{date_raw or ''}:{otp}")
+        return True, [{
+            "sender": sender,
+            "subject": subject,
+            "body": subject,
+            "date_str": str(date_raw or ""),
+            "ts": ts,
+            "layout": "code-api",
+            "otp": otp,
+            "uid": uid,
+            "trusted_code_api": not bool(sender),
+        }]
+
+    return False, []
+
+
+def _parse_relay_payload(text: str) -> tuple[bool, list[dict]]:
+    """内部解析：返回 (is_structured_json, msgs)。"""
+    text = text or ""
+    handled, structured = _parse_structured_code_json(text)
+    if handled:
+        return True, structured
+
+    msgs = _scan_json(text)
+    if msgs:
+        return False, msgs
+
+    msgs = _scan_html(text)
+    if msgs:
+        return False, msgs
+
+    _warn_fallback_once(text)
+    return False, _parse_fallback(text)
+
+
 def parse_relay_html(text: str) -> list[dict]:
     """把中转页响应解析成邮件列表。**不认模板**，三层依次降级。
 
     返回 [{"subject","sender","body","date_str","ts","layout"[,"otp","uid"]}, ...]，
     前两层按时间倒序（不依赖页面顺序）。
 
+        0. 结构化接码 JSON 接口（如 /api/v1/code、/api/v1/messages）
         1. JSON 通用扫描 —— 响应是 JSON 就走这条（不看字段名）
         2. HTML 通用扫描 —— 双闸门（独占行 + 品牌词），跨语言
         3. 整页扫描兜底 —— 前两层都空，保证还能凑合跑
@@ -638,18 +767,8 @@ def parse_relay_html(text: str) -> list[dict]:
     第 1 层返回 None 表示"不是 JSON"、返回 [] 表示"是 JSON 但没邮件"，
     两种都要继续往下走 —— 服务端吐个 {"error":...} 不该被当成"没新邮件"。
     """
-    text = text or ""
-
-    msgs = _scan_json(text)
-    if msgs:
-        return msgs
-
-    msgs = _scan_html(text)
-    if msgs:
-        return msgs
-
-    _warn_fallback_once(text)
-    return _parse_fallback(text)
+    _, msgs = _parse_relay_payload(text)
+    return msgs
 
 
 @register
@@ -753,31 +872,40 @@ class ICloudRelayProvider(MailProvider):
     # ──────────────────────── HTTP ────────────────────────
 
     def _fetch(self) -> str:
-        """拉中转页 HTML。
+        """拉中转页 HTML 或 API JSON。
 
         两家中转的"看全部"参数不一样（A 用 all=1，B 用 n=N），默认都只给
-        最新一封。实测两家都会忽略自己不认识的那个参数，所以两个一起带，
-        省掉一次探测请求。
+        最新一封。对 /api/ 类纯接口路径（如 /api/v1/code?key=...）保留原始参数不注入额外参数。
         """
         parts = urllib.parse.urlsplit(self.relay_url)
-        q = dict(urllib.parse.parse_qsl(parts.query))
-        q["all"] = "1"
-        q.setdefault("n", "20")
-        url = urllib.parse.urlunsplit(
-            (parts.scheme, parts.netloc, parts.path,
-             urllib.parse.urlencode(q), parts.fragment)
-        )
+        is_api_path = "/api/" in (parts.path or "").lower()
+        if is_api_path:
+            url = self.relay_url
+        else:
+            q = dict(urllib.parse.parse_qsl(parts.query))
+            q["all"] = "1"
+            q.setdefault("n", "20")
+            url = urllib.parse.urlunsplit(
+                (parts.scheme, parts.netloc, parts.path,
+                 urllib.parse.urlencode(q), parts.fragment)
+            )
         req = urllib.request.Request(url, headers={
             "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                            "AppleWebKit/537.36 (KHTML, like Gecko) "
                            "Chrome/136.0.0.0 Safari/537.36"),
-            "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+            "Accept": "application/json, text/html, application/xhtml+xml, */*;q=0.8",
             "Cache-Control": "no-cache",
         })
         try:
             with urllib.request.urlopen(req, timeout=self.http_timeout) as r:
                 return r.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as e:
+            if e.code == 429:
+                logger.warning(
+                    "[icloud_relay] 取件请求限流 429 (%s)",
+                    _redact_url(self.relay_url),
+                )
+                return ""
             # 401/403/404 → token 失效或链接写错，是配置问题，号本身没救
             if e.code in (401, 403, 404, 410):
                 raise MailProviderError(
@@ -865,9 +993,9 @@ class ICloudRelayProvider(MailProvider):
                         (e.headers.get("Retry-After") if e.headers else None) or "?",
                     )
                     return ""
-                logger.debug("[icloud_relay] 候选接口 %s -> HTTP %s", url, e.code)
+                logger.debug("[icloud_relay] 候选接口 %s -> HTTP %s", _redact_url(url), e.code)
             except Exception as e:
-                logger.debug("[icloud_relay] 候选接口 %s 异常: %s", url, e)
+                logger.debug("[icloud_relay] 候选接口 %s 异常: %s", _redact_url(url), e)
         return ""
 
     def _load(self) -> list[dict]:
@@ -878,11 +1006,11 @@ class ICloudRelayProvider(MailProvider):
         之后每轮（3 秒一次）直接走它，不再重复探测。
 
         不管字节从哪来，解析永远只有 `parse_relay_html` 这**一个**入口
-        （内部就是主人说的那两种：JSON 通用扫描 + HTML 通用扫描）。
+        （内部就是结构化接码 JSON + JSON 通用扫描 + HTML 通用扫描）。
         """
         # 认准过的源，直接走
         if self._source:
-            if self._source == "html":
+            if self._source in ("html", "direct"):
                 return parse_relay_html(self._fetch())
             raw = self._try_api(self._source)
             msgs = parse_relay_html(raw) if raw else []
@@ -892,17 +1020,18 @@ class ICloudRelayProvider(MailProvider):
             # 不重新探测，避免每轮都把所有候选打一遍
             return []
 
-        # 首轮探测：① 原始页面
-        #
-        # ⚠️ 判「这条路走通了」的标准是**扫描器真认出了码**，不是"解析返回了
-        #    非空列表"。整页兜底（layout=fallback）总会返回一条 otp=None 的
-        #    记录，拿它当"有货"会把 _source 锁死在页面上，真正有码的接口
-        #    再也不会被试到（ccmkil 那家就是：骨架页只有示例数据 123456）。
+        # 首轮探测：① 原始页面 / 直接接码接口
         html = self._fetch()
-        msgs = parse_relay_html(html)
+        structured, msgs = _parse_relay_payload(html)
+        if structured:
+            self._source = "direct"
+            logger.info("[icloud_relay] 取件源=结构化 JSON 接口（%s）", self._host)
+            return msgs
         if any(m.get("otp") for m in msgs):
             self._source = "html"
             logger.info("[icloud_relay] 取件源=页面本身（%s）", self._host)
+            return msgs
+        if "/api/" in urllib.parse.urlsplit(self.relay_url).path.lower():
             return msgs
 
         # ② 页面（必要时连它的 JS bundle 一起）自曝的接口，逐个试
@@ -913,16 +1042,12 @@ class ICloudRelayProvider(MailProvider):
             got = parse_relay_html(raw)
             if any(m.get("otp") for m in got):
                 self._source = api
-                logger.info("[icloud_relay] 取件源=接口 %s", api)
+                logger.info("[icloud_relay] 取件源=接口 %s", _redact_url(api))
                 return got
 
         # ③ 接口都没货 —— 页面兜底的结果（如果有）仍然交上去。
         #    信还没到时这里本来就该是空的，轮询会继续等。
         return msgs
-
-        # 都没货：可能是信还没到（正常，轮询继续等），也可能是这家真取不了。
-        # 不判死 —— 判死等于把号废掉，而超时至少还能 resend 重试。
-        return []
 
     def _messages(self) -> list[dict]:
         """给轮询用的包装：异常吞掉返回空列表（不该因一次网络抖动就崩）。"""
@@ -931,7 +1056,9 @@ class ICloudRelayProvider(MailProvider):
         except MailProviderError:
             raise                      # 致命错误要往上抛，不能被当成"暂时没邮件"
         except Exception as e:
-            logger.warning(f"[icloud_relay] 拉取邮件异常（吞掉重试）: {e}")
+            msg = str(e).replace(self.relay_url, _redact_url(self.relay_url))
+            msg = re.sub(r"([?&](?:key|token|access_key)=)[^&\s]+", r"\1***", msg, flags=re.I)
+            logger.warning(f"[icloud_relay] 拉取邮件异常（吞掉重试）: {msg}")
             return []
 
     @staticmethod
@@ -949,8 +1076,43 @@ class ICloudRelayProvider(MailProvider):
         return f"{m.get('date_str','')}|{m.get('subject','')[:80]}"
 
     def _looks_like_openai(self, m: dict) -> bool:
+        if m.get("trusted_code_api") and not (m.get("sender") or "").strip():
+            return True
         blob = f"{m.get('sender','')} {m.get('subject','')}".lower()
         return any(h in blob for h in _FROM_HINTS)
+
+    def peek_otp(
+        self,
+        email_addr: str,
+        issued_after: Optional[float] = None,
+        wait: float = 0.0,
+    ) -> Optional[str]:
+        """非破坏性预读：不更新 _seen / _snapshot_done，命中本轮时间戳内的码即返回。"""
+        deadline = time.time() + max(0.0, float(wait))
+        cutoff = (issued_after - 2.0) if issued_after is not None else None
+        while True:
+            try:
+                for m in self._messages():
+                    fp = self._fp(m)
+                    if fp in self._seen:
+                        continue
+                    ts = m.get("ts")
+                    if cutoff is not None and (ts is None or ts < cutoff):
+                        continue
+                    if not self._looks_like_openai(m):
+                        continue
+                    otp = m.get("otp") or extract_otp(
+                        f"{m.get('subject','')}\r\n\r\n{m.get('body','')}"
+                    )
+                    if otp:
+                        return otp
+            except MailProviderError:
+                raise
+            except Exception as e:
+                logger.debug("[icloud_relay] peek 异常（当作没探到）: %s", e)
+            if time.time() >= deadline:
+                return None
+            time.sleep(1)
 
     def wait_for_otp(
         self,
@@ -975,14 +1137,13 @@ class ICloudRelayProvider(MailProvider):
 
         # 起始快照：把开跑前页面上就有的邮件标记为已见。
         #
-        # ⚠️ 只在**第一次**调用时做。auth_flow 的 resend 重试链路会拿同一个
-        #    provider 实例反复调本方法（超时 → resend → 再等），如果每次进来
-        #    都重做快照，第 1 轮等待期间刚到的那封新验证码会在第 2 轮开头被
-        #    标记成"已见"，然后被永远跳过 —— 表现为"明明收到了却一直超时"。
-        #    时间窗 cutoff 才是防旧码的正解，_seen 只负责防同一封重复处理。
+        # ⚠️ 只在**第一次**调用时做。若新邮件时间已在 issued_after 之后（>= issued_after - 2），
+        #    保留为本轮候选（防止授权时抢跑发出的码被起始快照吞掉）。
         if not self._snapshot_done:
             try:
                 for m in self._messages():
+                    if issued_after is not None and m.get("ts") is not None and m["ts"] >= (issued_after - 2):
+                        continue
                     self._seen.add(self._fp(m))
                 self._snapshot_done = True
                 logger.debug(f"[icloud_relay] 初始已有 {len(self._seen)} 封，跳过")

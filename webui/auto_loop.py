@@ -17,7 +17,7 @@ import threading
 import time
 from typing import Any, Optional
 
-from . import db, registrar
+from . import db, registrar, veilimage_cdk
 from mail_providers import MailProviderError, get_provider_class
 
 logger = logging.getLogger("auto_loop")
@@ -295,6 +295,8 @@ class AutoLoopController:
                 "last_message": self._last_message,
                 "last_break_reason": self._last_break_reason,
                 "pool_stats": stats,
+                "active_mail_source": db.get_setting("mail_source", "outlook"),
+                "active_mail_available": db.count_active_mail_available(),
                 "proxy_balance": proxy_balance,
             }
 
@@ -441,6 +443,10 @@ class AutoLoopController:
     def _manage_loop(self):
         """主控线程：启动 worker，等所有 worker 结束，更新最终状态。"""
         try:
+            self._maybe_replenish_veilimage("auto_loop_start")
+        except Exception as e:
+            logger.warning(f"auto_loop 启动前 VeilImage 补邮箱检查异常: {e}")
+        try:
             workers = []
             for wid in range(self._concurrency):
                 t = threading.Thread(
@@ -466,6 +472,25 @@ class AutoLoopController:
                     f"已停止（成功 {self._registered_ok} / 失败 {self._registered_fail}）"
                 )
             self._broadcast("state", self._snapshot())
+
+    def _maybe_replenish_veilimage(self, reason: str = "auto_loop") -> dict:
+        """若启用 VeilImage CDK 且可用邮箱低于水位线，触发非阻塞单飞补邮箱。"""
+        if not veilimage_cdk.CONTROLLER.is_enabled():
+            return {"ok": True, "skipped": True, "reason": "disabled"}
+        mail_src = (db.get_setting("mail_source", "outlook") or "outlook").strip().lower()
+        if mail_src != "icloud_relay":
+            return {"ok": True, "skipped": True, "reason": "mail_source_mismatch"}
+        res = veilimage_cdk.CONTROLLER.maybe_auto_claim(reason=reason)
+        if res.get("ok") and not res.get("skipped"):
+            msg = (
+                f"VeilImage CDK 自动补邮箱完成：提取 {res.get('allocated', 0)} 条，"
+                f"新增 {res.get('inserted', 0)} 个邮箱（余 {res.get('remaining_balance', '?')}）"
+            )
+            self._set_message(msg)
+            self._broadcast("veilimage_claimed", res)
+        elif not res.get("ok") and not res.get("skipped") and res.get("reason") not in ("in_flight",):
+            self._set_message(f"VeilImage CDK 补邮箱异常：{res.get('error', res.get('reason', 'unknown'))}")
+        return res
 
     def _worker_loop(self, worker_id: int):
         """单 worker 循环：claim → 跑 → 等结束 → 继续。"""
@@ -516,6 +541,11 @@ class AutoLoopController:
                 self._set_message(str(e))
                 return
             if pooled:
+                if mail_source == "icloud_relay":
+                    try:
+                        self._maybe_replenish_veilimage("auto_loop_low_watermark")
+                    except Exception as e:
+                        logger.warning(f"[worker-{worker_id}] VeilImage 自动补邮箱异常: {e}")
                 account = db.claim_next(kind=mail_source)
             else:
                 account = {
@@ -527,6 +557,17 @@ class AutoLoopController:
                     "cf_domain_index": worker_id,
                 }
             if not account:
+                if pooled and mail_source == "icloud_relay":
+                    try:
+                        rep = self._maybe_replenish_veilimage("auto_loop_empty_pool")
+                    except Exception as e:
+                        rep = {"ok": False, "error": str(e)}
+                    if rep.get("ok") and (rep.get("inserted", 0) > 0 or rep.get("updated", 0) > 0):
+                        idle_round = 0
+                        continue
+                    if rep.get("reason") == "in_flight":
+                        time.sleep(1.0)
+                        continue
                 idle_round += 1
                 if self._options.get("stop_on_empty_pool") and idle_round >= 3:
                     logger.info(f"[worker-{worker_id}] 号池连续 {idle_round} 次空池，自动退出")

@@ -9,6 +9,7 @@ import { useProxyStore } from '@/stores/proxy'
 import { useRuntimeStore } from '@/stores/runtime'
 import LogPanel from '@/components/LogPanel.vue'
 import StatusDot from '@/components/StatusDot.vue'
+import VeilImageCdkPanel from '@/components/VeilImageCdkPanel.vue'
 
 const router = useRouter()
 const { form } = storeToRefs(useFormStore())
@@ -269,6 +270,8 @@ async function call(fn, name) {
       </div>
       <p v-if="autoStatus.last_message" class="hint" style="margin-top: 8px">{{ autoStatus.last_message }}</p>
     </el-card>
+
+    <VeilImageCdkPanel />
 
     <el-card shadow="never">
       <LogPanel />

@@ -114,6 +114,17 @@ export const useRuntimeStore = defineStore('runtime', () => {
           banner.value = d.reason
         } catch (_) {}
       },
+      veilimage_claimed: (e) => {
+        try {
+          const d = JSON.parse(e.data)
+          addLog(
+            `[veilimage] 自动提取 ${d.allocated || 0} 条，入库 ${d.inserted || 0} 个邮箱（余 ${d.remaining_balance ?? '?'}）`,
+            'ok',
+          )
+          useStatsStore().refresh()
+          bumpData()
+        } catch (_) {}
+      },
     }, () => {
       // 断线自动重连
       try { es.close() } catch (_) {}
